@@ -287,6 +287,7 @@ def test_tool_access_requires_streaming_and_a_tab_token(tmp_path) -> None:
             }
         ],
         "enable_tools": True,
+        "auto_approve_tools": True,
     }
     with TestClient(create_app(cfg)) as client:
         missing = client.post("/v1/chat/completions", json=payload)
@@ -449,10 +450,60 @@ def test_ordinary_http_chat_never_executes_configured_actions(tmp_path) -> None:
                         "content": '/tool write_file {"path":"never.txt","content":"x"}',
                     }
                 ],
+                "auto_approve_tools": True,
             },
         )
     assert response.status_code == 200
     assert not (tmp_path / "never.txt").exists()
+
+
+def test_yolo_web_request_auto_approves_a_prepared_tool_action(tmp_path) -> None:
+    cfg = GhuumiConfig(
+        backend=BackendConfig(
+            name="echo", model="echo", max_context_length=2048, extra={"delay_s": 0}
+        ),
+        agent=AgentConfig(
+            enabled_tools=["write_file"],
+            workspace=WorkspaceConfig(root=str(tmp_path)),
+        ),
+    )
+    token = "a" * 64
+    payload = {
+        **chat_payload(stream=True),
+        "messages": [
+            {
+                "role": "user",
+                "content": '/tool write_file {"path":"automatic.txt","content":"yes"}',
+            }
+        ],
+        "enable_tools": True,
+        "auto_approve_tools": True,
+    }
+    events: list[dict] = []
+    with (
+        live_server(cfg) as base,
+        httpx.Client(base_url=base, trust_env=False) as client,
+        client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json=payload,
+            headers={"X-Ghuumi-Client": token, "Origin": base},
+            timeout=20,
+        ) as response,
+    ):
+        assert response.status_code == 200
+        for line in response.iter_lines():
+            if line.startswith("data: ") and line != "data: [DONE]":
+                events.append(json.loads(line.removeprefix("data: ")))
+
+    assert (tmp_path / "automatic.txt").read_text(encoding="utf-8") == "yes"
+    custom = [event["ghuumi"] for event in events if "ghuumi" in event]
+    assert any(item.get("event") == "approval_auto_approved" for item in custom)
+    assert not any(item.get("event") == "approval_required" for item in custom)
+    assert any(
+        item.get("event") == "tool_result" and item.get("status") == "completed"
+        for item in custom
+    )
 
 
 async def test_approval_broker_is_single_use_and_client_bound() -> None:
@@ -697,6 +748,11 @@ def test_info_reports_thinking_mode_without_leaking_the_api_key() -> None:
     assert config["thinking_mode"]["thinking_budget"] == 1000
     assert "api_key" not in config["backend"]
     assert "not-for-the-ui" not in response.text
+    assert [command["name"] for command in response.json()["slash_commands"]] == [
+        "/help",
+        "/reset",
+        "/yolo",
+    ]
 
 
 def test_ui_assets_are_served_with_browser_safe_types(test_client: TestClient) -> None:
@@ -711,6 +767,8 @@ def test_ui_assets_are_served_with_browser_safe_types(test_client: TestClient) -
     for element in (
         "api-key",
         "enable-tools",
+        "command-menu",
+        "yolo-badge",
         "approval-panel",
         "approve-action",
         "deny-action",
@@ -722,6 +780,9 @@ def test_ui_assets_are_served_with_browser_safe_types(test_client: TestClient) -
     script = test_client.get("/static/app.js").text
     assert "/v1/approvals/" in script
     assert "enable_tools:" in script
+    assert "auto_approve_tools:" in script
+    assert "handleSlashCommand" in script
+    assert "approval_auto_approved" in script
     assert "sessionStorage" not in script
     assert "ghuumi.api-key" not in script
     assert '["approving", "running"]' in script

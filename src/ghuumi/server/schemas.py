@@ -57,6 +57,9 @@ class ChatCompletionRequest(BaseModel):
     # Ghuumi-only. The normal OpenAI-compatible path stays tool-free unless the
     # same-origin web client explicitly opts in and can prove its client identity.
     enable_tools: bool = False
+    # Session opt-in used by the UI's /yolo command. It has an effect only when
+    # enable_tools is true, and never adds tools to an otherwise tool-free chat.
+    auto_approve_tools: bool = False
 
     max_tokens: int | None = Field(default=None, ge=1)
     max_completion_tokens: int | None = Field(default=None, ge=1)  # newer OpenAI alias

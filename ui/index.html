@@ -53,7 +53,8 @@
         <input type="checkbox" id="enable-tools" disabled />
         <span>Allow tools for this chat</span>
       </label>
-      <small class="muted">Every command, file change and browser action waits for approval.</small>
+      <small class="muted" id="tool-approval-note">Every command, file change and browser action waits for approval.</small>
+      <small class="tool-command-status hidden" id="tool-command-status" role="status"></small>
       <small class="tool-list" id="tool-list"></small>
       <small class="tool-errors hidden" id="tool-errors"></small>
     </section>
@@ -153,7 +154,7 @@
         <span id="approval-tool" class="approval-tool"></span>
       </div>
       <pre id="approval-summary" tabindex="0"></pre>
-      <p class="approval-warning">
+      <p class="approval-warning" id="approval-warning">
         Approval gives this action your permissions. It may access other folders or the network.
       </p>
       <pre id="approval-output" class="approval-output hidden" tabindex="0"></pre>
@@ -165,13 +166,19 @@
 
     <div id="composer">
       <div class="composer-inner">
-        <textarea id="input" rows="1" placeholder="Message Ghuumi…  (Enter to send, Shift+Enter for newline)"></textarea>
+        <div id="command-menu" class="command-menu hidden" role="listbox"
+             aria-label="Slash commands"></div>
+        <textarea id="input" rows="1" role="combobox" aria-autocomplete="list"
+                  aria-controls="command-menu" aria-expanded="false"
+                  placeholder="Message Ghuumi…  (Type / for commands; Enter to send)"></textarea>
         <div class="composer-bar">
           <button id="think-btn" class="pill" type="button" aria-pressed="false"
                   title="Let the model reason before it answers (reasoning models only)">
             <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.6 10.8c.6.5 1 1.2 1.1 2V16h5v-.2c.1-.8.5-1.5 1.1-2A6 6 0 0 0 12 3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             Think
           </button>
+          <span id="yolo-badge" class="yolo-badge hidden"
+                title="YOLO is on: changing tools run without another approval">YOLO · AUTO</span>
           <span class="spacer"></span>
           <button id="send-btn" title="Send">
             <svg viewBox="0 0 24 24" width="18" height="18"><path d="M3 20l18-8L3 4v6l12 2-12 2v6z" fill="currentColor"/></svg>

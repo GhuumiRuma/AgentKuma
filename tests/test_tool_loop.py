@@ -34,6 +34,7 @@ from ghuumi.agent.chat import (
     _normalize_calls,
     _parse_arguments,
 )
+from ghuumi.agent.slash import SlashCommandError, SlashSession, parse_slash_command
 from ghuumi.agent.tools import WORKSPACE_TOOLS, ApprovalRequest, Tool, declined
 from ghuumi.agent.untrusted import CONTROL_TOKEN, neutralize_control_tokens
 from ghuumi.backends.base import Backend
@@ -819,6 +820,48 @@ def chat(profile: Path, project: Path, prompt: str, answers: str | None) -> str:
     )
     assert result.exit_code == 0, result.output
     return ANSI.sub("", result.output)
+
+
+def test_slash_commands_are_session_local_and_support_explicit_yolo_modes() -> None:
+    session = SlashSession()
+    turned_on = session.run(parse_slash_command("/YOLO") or pytest.fail("not parsed"))
+    assert turned_on.action == "yolo" and turned_on.auto_approve is True
+    assert session.auto_approve is True
+    assert session.run(parse_slash_command("/yolo status") or pytest.fail("not parsed")).auto_approve
+    assert not session.run(parse_slash_command("/yolo off") or pytest.fail("not parsed")).auto_approve
+    assert not SlashSession().auto_approve
+    assert parse_slash_command('/tool write_file {"path":"a.txt"}', passthrough=("/tool",)) is None
+    with pytest.raises(SlashCommandError, match="Usage: /yolo"):
+        session.run(parse_slash_command("/yolo maybe") or pytest.fail("not parsed"))
+    with pytest.raises(SlashCommandError, match="Unknown command"):
+        parse_slash_command("/not-a-command")
+
+
+def test_chat_yolo_auto_approves_only_after_the_command_is_entered(
+    echo_profile: Path, project: Path
+) -> None:
+    result = CliRunner().invoke(
+        app,
+        ["chat", "-c", str(echo_profile), "-w", str(project)],
+        input=(
+            "/yolo on\n"
+            f"{WRITE_HI}\n"
+            "/yolo off\n"
+            '/tool write_file {"path": "b.txt", "content": "no"}\n'
+            "n\n"
+            "/exit\n"
+        ),
+        env=WIDE,
+    )
+    text = ANSI.sub("", result.output)
+    assert result.exit_code == 0, result.output
+    assert (project / "a.txt").read_bytes() == b"hi"
+    assert "YOLO is on for this chat." in text
+    assert "write_file - YOLO auto-approved" in text
+    assert "Create a.txt (1 line)" in text
+    assert text.count("Allow this? [y/N]") == 1
+    assert "YOLO is off for this chat." in text
+    assert not (project / "b.txt").exists()
 
 
 def test_chat_shows_the_change_and_makes_it_after_yes(echo_profile: Path, project: Path) -> None:
