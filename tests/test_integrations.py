@@ -2,6 +2,7 @@
 
 import json
 import socket
+import sys
 import threading
 import time
 from collections.abc import Generator
@@ -25,6 +26,7 @@ from ghuumi.agent.repository import (
 from ghuumi.agent.tools import ToolBelt
 from ghuumi.agent.workspace import Workspace, WorkspaceConfig, WorkspaceRegistry
 from ghuumi.core.config import AgentConfig, BackendConfig, GhuumiConfig
+from ghuumi.core.errors import ToolError
 from ghuumi.server.app import create_app
 from ghuumi.server.schemas import ChatReferenceIn
 
@@ -360,6 +362,54 @@ def test_workspace_and_github_routes_are_browser_bound_and_offline_mockable(
         assert client.get("/v1/github/pulls", headers=BROWSER_HEADERS).json()[
             "items"
         ][0]["number"] == 5
+
+
+def test_github_status_hides_subprocess_errors_and_logs_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = GhuumiConfig(
+        backend=BackendConfig(name="echo", model="echo", extra={"delay_s": 0}),
+        agent=AgentConfig(workspace=WorkspaceConfig(root=str(tmp_path))),
+    )
+    private_error = (
+        r"fatal: cannot access C:\users\private\repository; "
+        "authentication token=client-private-value"
+    )
+
+    async def run(program: str, arguments: list[str], **_: Any) -> ProcessResult:
+        assert program == "gh"
+        assert arguments[:2] == ["repo", "view"]
+        return ProcessResult("", private_error, 1)
+
+    logged: list[tuple[str, BaseException | None]] = []
+
+    def capture_exception(message: str) -> None:
+        logged.append((message, sys.exc_info()[1]))
+
+    monkeypatch.setattr(GithubRepository, "available", property(lambda self: True))
+    monkeypatch.setattr("ghuumi.agent.repository.run_program", run)
+    monkeypatch.setattr(
+        "ghuumi.server.routes_integrations.logger.exception",
+        capture_exception,
+    )
+
+    with TestClient(create_app(config)) as client:
+        response = client.get("/v1/github/status", headers=BROWSER_HEADERS)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "available": False,
+        "error": (
+            "GitHub repository status could not be loaded. Check GitHub CLI "
+            "authentication and the workspace's GitHub remote, then try again."
+        ),
+        "repository": None,
+    }
+    assert private_error not in response.text
+    assert len(logged) == 1
+    assert logged[0][0] == "GitHub repository status check failed"
+    assert isinstance(logged[0][1], ToolError)
+    assert private_error in str(logged[0][1])
 
 
 def test_chat_references_and_inline_completion_use_selected_workspace(

@@ -28,6 +28,10 @@ from ghuumi.server.schemas import InlineCompletionIn, WorkspaceSelectionIn, Work
 
 router = APIRouter()
 logger = get_logger(__name__)
+_GITHUB_STATUS_ERROR = (
+    "GitHub repository status could not be loaded. Check GitHub CLI authentication "
+    "and the workspace's GitHub remote, then try again."
+)
 
 
 def _selected(
@@ -226,8 +230,9 @@ async def github_status(
         }
     try:
         repository = await github.repository()
-    except ToolError as exc:
-        return {"available": False, "error": str(exc), "repository": None}
+    except ToolError:
+        logger.exception("GitHub repository status check failed")
+        return {"available": False, "error": _GITHUB_STATUS_ERROR, "repository": None}
     return {"available": True, "error": None, "repository": repository}
 
 
