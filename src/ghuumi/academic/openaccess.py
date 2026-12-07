@@ -34,9 +34,14 @@ from ghuumi.academic.web import (
     https_upgrade,
 )
 from ghuumi.core.errors import GhuumiError, RequestError
+from ghuumi.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 OPENALEX = "https://api.openalex.org"
 UNPAYWALL = "https://api.unpaywall.org/v2"
+PUBLIC_BATCH_ERROR = "Open-access lookup failed."
+PUBLIC_BATCH_STOPPED = "Open-access batch stopped after a provider failure."
 # Only what the catalogue uses. DOI lookups are free; searches draw on a daily budget.
 WORK_FIELDS = ",".join((
     "id", "doi", "display_name", "type", "publication_year", "authorships", "primary_location",
@@ -445,6 +450,8 @@ def find_open_access_batch(
     """Check DOI works never checked first, then the least recently checked."""
     if not 1 <= limit <= 20:
         raise RequestError("Open-access batches check 1..20 works")
+    if provider not in PROVIDERS:
+        raise RequestError("Open-access provider must be openalex or unpaywall")
     if provider == "unpaywall" and not contact_email:
         raise RequestError("Unpaywall needs academic.contact_email, your own address, in configuration")
     web = web or PublicWeb()
@@ -457,11 +464,13 @@ def find_open_access_batch(
                 catalog, source.id, provider=provider, web=web,
                 openalex_api_key=openalex_api_key, contact_email=contact_email,
             ))
-        except TransientFetchError as exc:
+        except TransientFetchError:
             # An outage or a spent budget would fail every remaining lookup too.
-            errors.append(dict(source_id=source.id, error=str(exc)))
-            stopped = str(exc)
+            logger.exception("Open-access batch stopped for source %s", source.id)
+            errors.append(dict(source_id=source.id, error=PUBLIC_BATCH_ERROR))
+            stopped = PUBLIC_BATCH_STOPPED
             break
-        except GhuumiError as exc:
-            errors.append(dict(source_id=source.id, error=str(exc)))
+        except GhuumiError:
+            logger.exception("Open-access lookup failed for source %s", source.id)
+            errors.append(dict(source_id=source.id, error=PUBLIC_BATCH_ERROR))
     return dict(results=results, errors=errors, stopped=stopped)

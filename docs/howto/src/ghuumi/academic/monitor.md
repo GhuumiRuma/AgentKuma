@@ -12,6 +12,13 @@ when enabled by `academic.monitor_interval_s`; its default is zero/manual-only.
 It shares the server's two network slots and joins an in-progress thread on
 shutdown. Only one server process should enable periodic monitoring.
 
+Exception details are never client data here. `check_updates` persists the fixed
+message `"Editorial update check failed."`, and `check_batch` returns that same
+message for each failed source. The original exception remains in server logs
+and is still raised by a direct single-source call. This keeps the batch API,
+`/monitor/status`, and persisted `update_check` responses free of provider or
+database diagnostic text.
+
 Do not automatically generate reviewed criticism, credentials or copying
 permission from a provider report. Human notice confirmation is handled
 transactionally by `Catalog.review_notice`.

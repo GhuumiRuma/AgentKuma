@@ -20,6 +20,7 @@ from ghuumi.core.logging import get_logger
 __all__ = ["UpdateMonitor", "check_batch", "check_updates", "normalized_doi"]
 
 logger = get_logger(__name__)
+PUBLIC_CHECK_ERROR = "Editorial update check failed."
 
 
 class UpdateTarget(BaseModel):
@@ -100,8 +101,8 @@ def check_updates(catalog: Catalog, source_id: str, web: PublicWeb | None = None
             ),
         )
     except (GhuumiError, ValidationError) as exc:
-        catalog.record_check(source_id, error=str(exc))
-        logger.warning("Editorial check failed for %s: %s", source_id, exc)
+        catalog.record_check(source_id, error=PUBLIC_CHECK_ERROR)
+        logger.exception("Editorial check failed for source %s", source_id)
         if isinstance(exc, ValidationError):
             raise FetchError("Crossref returned invalid editorial notice fields") from exc
         raise
@@ -114,8 +115,9 @@ def check_batch(catalog: Catalog, limit: int = 10, stop: Event | None = None) ->
             break
         try:
             results.append(check_updates(catalog, source.id))
-        except GhuumiError as exc:
-            errors.append(dict(source_id=source.id, error=str(exc)))
+        except GhuumiError:
+            logger.exception("Editorial batch check failed for source %s", source.id)
+            errors.append(dict(source_id=source.id, error=PUBLIC_CHECK_ERROR))
     return dict(results=results, errors=errors)
 
 

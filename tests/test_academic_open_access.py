@@ -314,7 +314,7 @@ def test_openalex_discovery_catalogues_works_their_status_and_free_copies(catalo
         discover(catalog, "calculus", provider="crossref", open_access_only=True, web=Index())
 
 
-def test_batches_check_unchecked_dois_first_and_stop_on_outages(catalog):
+def test_batches_check_unchecked_dois_first_and_stop_on_outages(catalog, caplog):
     never = paywalled(catalog, doi="10.5555/never")
     stale = paywalled(catalog, doi="10.5555/stale")
     find_open_access(catalog, stale.id, web=lookup(status="closed"))
@@ -324,10 +324,16 @@ def test_batches_check_unchecked_dois_first_and_stop_on_outages(catalog):
     catalog.link(Relationship(source_id=never.id, target_id=copy.id, kind="open_copy", note="Free copy"))
     assert [item.id for item in catalog.open_access_due()] == [never.id, stale.id]
     assert [item.id for item in catalog.open_access_due(topic_id="algebra")] == []
-    busy = Index(("https://api.openalex.org/", TransientFetchError("Search provider returned HTTP 503")))
+    marker = "provider-private-diagnostic-503"
+    busy = Index(("https://api.openalex.org/", TransientFetchError(marker)))
     outcome = find_open_access_batch(catalog, web=busy)
-    assert outcome["results"] == [] and len(busy.calls) == 1 and "503" in outcome["stopped"]
-    assert outcome["errors"] == [{"source_id": never.id, "error": "Search provider returned HTTP 503"}]
+    assert outcome["results"] == [] and len(busy.calls) == 1
+    assert outcome["stopped"] == openaccess.PUBLIC_BATCH_STOPPED
+    assert outcome["errors"] == [
+        {"source_id": never.id, "error": openaccess.PUBLIC_BATCH_ERROR}
+    ]
+    assert marker not in json.dumps(outcome)
+    assert marker in caplog.text
     done = find_open_access_batch(catalog, topic_id="calculus", web=lookup(ARXIV_ABS))
     assert [item["source_id"] for item in done["results"]] == [never.id, stale.id]
     assert done["errors"] == [] and done["stopped"] is None
@@ -336,6 +342,22 @@ def test_batches_check_unchecked_dois_first_and_stop_on_outages(catalog):
             find_open_access_batch(catalog, limit=limit, web=Index())
     with pytest.raises(RequestError, match="contact_email"):
         find_open_access_batch(catalog, provider="unpaywall", web=Index())
+
+
+def test_open_access_batch_sanitizes_non_transient_errors(catalog, caplog):
+    source = paywalled(catalog, doi="10.5555/private-error")
+    marker = "provider-private-parser-diagnostic"
+    broken = Index(("https://api.openalex.org/", FetchError(marker)))
+    outcome = find_open_access_batch(catalog, web=broken)
+    assert outcome == {
+        "results": [],
+        "errors": [
+            {"source_id": source.id, "error": openaccess.PUBLIC_BATCH_ERROR}
+        ],
+        "stopped": None,
+    }
+    assert marker not in json.dumps(outcome)
+    assert marker in caplog.text
 
 
 @contextmanager
@@ -371,6 +393,19 @@ def test_open_access_api(tmp_path, echo_config, monkeypatch):
              contact_email="reader@uni.example") as client:
         flags = client.get("/v1/academic/overview").json()
         assert (flags["openalex_key_configured"], flags["unpaywall_configured"]) == (True, True)
+
+
+def test_open_access_api_does_not_expose_batch_exception_details(
+    tmp_path, echo_config, monkeypatch
+):
+    marker = "provider-private-http-context"
+    broken = Index(("https://api.openalex.org/", TransientFetchError(marker)))
+    with api(tmp_path, echo_config, monkeypatch, broken) as client:
+        paywalled(client.app.state.academic)
+        response = client.post("/v1/academic/open-access?topic_id=calculus&limit=5")
+        assert response.status_code == 200
+        assert response.json()["stopped"] == openaccess.PUBLIC_BATCH_STOPPED
+        assert marker not in response.text
 
 
 def test_open_access_cli(tmp_path, monkeypatch):

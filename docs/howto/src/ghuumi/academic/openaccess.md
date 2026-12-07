@@ -40,9 +40,13 @@ entries are dropped once it has a versioned one. URLs are made HTTPS-first with
 
 Failures: `ProviderMissing` (HTTP 404) means "not indexed" and is recorded as a check
 with no status; `RateLimited` gains a hint about `academic.openalex_api_key` when no key
-is set; other `TransientFetchError`s propagate as HTTP 503 and stop a batch, so an
-outage or a spent budget does not fail every remaining work. Unpaywall without
-`academic.contact_email` is a `RequestError` before any request is sent.
+is set; other `TransientFetchError`s stop a batch, so an outage or a spent budget
+does not fail every remaining work. Batch and stopped fields contain fixed public
+messages (`"Open-access lookup failed."` and
+`"Open-access batch stopped after a provider failure."`), while the original exception
+is retained only in server logs. Single-work lookups still raise their deliberate
+domain error. Unpaywall without `academic.contact_email` is a `RequestError` before
+any request is sent.
 
 Tests: `tests/test_academic_open_access.py` uses payloads shaped like live OpenAlex and
 Unpaywall answers. [User guide](../../../../ACADEMIC.md#find-legal-open-access-copies).
