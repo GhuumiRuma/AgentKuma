@@ -32,25 +32,12 @@ const MAX_TOKEN_STEPS = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 // the thinking budget is spent.
 const BUDGET_STEPS = [256, 512, 1024, 2048, 4096, 8192, 16384, 24576, null];
 
-function storedSessionValue(key, fallback) {
-  try {
-    return sessionStorage.getItem(key) || fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function saveSessionValue(key, value) {
-  try { sessionStorage.setItem(key, value); } catch { /* this tab still works */ }
-}
-
 function newClientId() {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-// Reloading abandons pending streams, so a fresh in-memory identity is safer
-// than a copied sessionStorage token in a duplicated tab.
+// Reloading abandons pending streams, so every page gets a fresh identity.
 const clientId = newClientId();
 
 const state = {
@@ -62,7 +49,7 @@ const state = {
   thinkTouched: false,   // once the user clicks it, the server default stops applying
   controlsReady: false,
   clientId,
-  apiKey: storedSessionValue("ghuumi.api-key", ""),
+  apiKey: "",
   approval: null,
 };
 
@@ -809,9 +796,9 @@ function init() {
   });
   $("save-api-key").addEventListener("click", () => {
     state.apiKey = $("api-key").value.trim();
-    saveSessionValue("ghuumi.api-key", state.apiKey);
+    $("api-key").value = "";
     $("auth-message").textContent = state.apiKey
-      ? "Key saved for this browser session."
+      ? "Key kept in memory until this page reloads or closes."
       : "No key set.";
     if (state.apiKey) $("auth-panel").classList.add("hidden");
     refreshInfo();

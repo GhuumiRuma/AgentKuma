@@ -722,5 +722,7 @@ def test_ui_assets_are_served_with_browser_safe_types(test_client: TestClient) -
     script = test_client.get("/static/app.js").text
     assert "/v1/approvals/" in script
     assert "enable_tools:" in script
+    assert "sessionStorage" not in script
+    assert "ghuumi.api-key" not in script
     assert '["approving", "running"]' in script
     assert '["approving", "denying"].includes(state.approval.status)' in script

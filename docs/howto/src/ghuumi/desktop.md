@@ -66,7 +66,7 @@ The shortcuts run `pythonw.exe -m ghuumi app`, which opens no console window. `l
 | Slow answers and a stuttering game | The game started after "Ghuumi" (full settings) and the card overflowed. | Close Ghuumi and use "Ghuumi (gaming)". |
 | `--install`: "Desktop shortcuts are made for Windows only" | Another operating system. | Start `ghuumi app -c PROFILE` from a launcher of your own. |
 | Tools are disabled in the app window | It connected to an already-running server that was started without `--workspace`, or the profile did not enable a tool. | Stop that server, then start `ghuumi app ... --workspace DIR` so the owned server has the requested action configuration. |
-| The API key panel opens | `server.api_key` is configured. | Enter the current key; it is stored only in this browser window's session storage. |
+| The API key panel opens | `server.api_key` is configured. | Enter the current key; it is kept only in page memory and must be re-entered after reload. |
 
 ## Related files
 

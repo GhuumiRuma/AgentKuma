@@ -228,7 +228,7 @@ A sampling preset that is applied over `generation` only while thinking is on. R
 | `approval_timeout_s` | `120` | How long a web/desktop prepared action may wait. Expiry is a denial and never runs the action. |
 | `tool_origins` | `[]` | Exact trusted HTTP(S) origins for tool-enabled browser requests. Empty derives only loopback `localhost`, `127.0.0.1` and `[::1]` origins. A named non-loopback host requires an explicit list; wildcard and path-bearing values are rejected. |
 | `serve_ui` | `true` | Serves the web UI at `/` and `/static`. Set `false` for an API-only server. |
-| `api_key` | `null` | When set, chat, backend and approval POSTs require `Authorization: Bearer <api_key>`. Empty or whitespace-padded keys are invalid. Non-loopback workspace tools require a non-empty key. Status routes remain open but redact credentials; the bundled UI keeps the key in session storage for this tab. |
+| `api_key` | `null` | When set, chat, backend and approval POSTs require `Authorization: Bearer <api_key>`. Empty or whitespace-padded keys are invalid. Non-loopback workspace tools require a non-empty key. Status routes remain open but redact credentials; the bundled UI keeps the key only in page memory and drops it on reload. |
 
 ### `telemetry`
 

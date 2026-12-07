@@ -242,7 +242,7 @@ What the numbers mean (`_stream_sse`, `src\ghuumi\server\routes_chat.py:113-210`
 | Server outcome | What the user sees |
 |---|---|
 | 400 `RequestError` (e.g. empty `messages`) | error row `**Request failed:** <message>` |
-| 401 `AuthError` | reveal the API-access panel; the key is stored only in `sessionStorage` and sent as a bearer token |
+| 401 `AuthError` | reveal the API-access panel; the key stays only in page memory and is sent as a bearer token |
 
 Approval HTTP acknowledgements are conditional updates. They change the card
 only while it is still `pending`; an SSE `completed` or `failed` result that
@@ -407,18 +407,16 @@ Every rule sees escaped text: match `&gt;`, `&lt;`, `&amp;`, `&quot;`, `&#39;`, 
 
 ### Send an API key
 
-With `server.api_key` set, chat and swap require `Authorization: Bearer <api_key>`. The UI files and `/v1/info` stay public. Never hard-code the key in this file: anyone who can load the page can read it. Keep it in tab-scoped storage instead:
+With `server.api_key` set, chat and swap require `Authorization: Bearer <api_key>`. The UI files and `/v1/info` stay public. Never hard-code the key in this file or persist it to browser storage: anyone with script access can read those values. The UI asks for the key, clears the password field, and keeps the value only in `state.apiKey` until the page reloads or closes:
 
 ```js
-function authHeaders() {
-  const key = sessionStorage.getItem("ghuumi.apiKey");
-  return key ? { Authorization: "Bearer " + key } : {};
+function requestHeaders(includeContentType = false) {
+  const headers = { "X-Ghuumi-Client": state.clientId };
+  if (includeContentType) headers["Content-Type"] = "application/json";
+  if (state.apiKey) headers.Authorization = `Bearer ${state.apiKey}`;
+  return headers;
 }
-// In send() and in the swap handler:
-//   headers: { "Content-Type": "application/json", ...authHeaders() },
 ```
-
-Set it once per tab from the DevTools console: `sessionStorage.setItem("ghuumi.apiKey", "<api_key>")`.
 
 ### Remember the Think choice across reloads
 

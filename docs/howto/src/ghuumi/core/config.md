@@ -290,7 +290,8 @@ A new generation knob belongs on `GenerationParams`; see `docs\howto\src\ghuumi\
   is not the action permission boundary. Tool-enabled chat and approval routes
   additionally require a tab token and a same-origin `Origin`; a non-loopback
   tool server requires an API key. The bundled UI can enter that key, stores it
-  only in `sessionStorage`, and sends it as `Authorization: Bearer ...`.
+  only in page memory (cleared by reload or close), and sends it as
+  `Authorization: Bearer ...`.
 - **`ghuumi config` prints API keys.** `dump_yaml` redacts nothing. Workaround: delete the `api_key:` lines before sharing.
 - **An all-digit API key from an environment variable becomes an int**, and validation then fails with `Input should be a valid string`. Workaround: quote it inside the value, `$env:GHUUMI_SERVER__API_KEY = '"12345"'`.
 - **`server.max_concurrent_requests` has no minimum.** `0` makes every generation wait forever, and no error is logged; a negative value fails at startup with `ValueError: Semaphore initial value must be >= 0`. Workaround: keep it ≥ 1, and ≥ `llama_server.parallel`.
