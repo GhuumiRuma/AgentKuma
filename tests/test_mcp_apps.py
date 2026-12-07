@@ -2,18 +2,28 @@
 server cannot take the chat down, scaffolding never overwrites, and the dev prompt is present.
 """
 
+import asyncio
 import json
 import sys
 import textwrap
+import threading
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from ghuumi.agent.mcp import load_mcp_file, tool_name
+from ghuumi.agent.chat import ChatAgent
+from ghuumi.agent.mcp import McpTool, load_mcp_file, tool_name
 from ghuumi.agent.prompt import DEVELOPER_MODE_RULES, build_system_prompt
-from ghuumi.agent.tools import ApprovalRequest, ToolBelt
-from ghuumi.core.config import AgentConfig, McpServerConfig, WorkspaceConfig
+from ghuumi.agent.tools import ApprovalRequest, CurrentTimeTool, ToolBelt
+from ghuumi.backends.echo import EchoBackend
+from ghuumi.core.config import (
+    AgentConfig,
+    BackendConfig,
+    GhuumiConfig,
+    McpServerConfig,
+    WorkspaceConfig,
+)
 from ghuumi.core.errors import ConfigError
 
 SERVER = textwrap.dedent(
@@ -90,6 +100,42 @@ async def test_playwright_style_mcp_calls_each_wait_for_explicit_approval(
     assert all(request.tool == "mcp_playwright_add" for request in asked)
 
 
+async def test_cancelled_mcp_call_keeps_the_action_lock_until_its_thread_settles(
+    server: McpServerConfig,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowConnection:
+        config = server
+
+        def call_tool(self, name: str, arguments: dict) -> str:
+            started.set()
+            release.wait(timeout=2)
+            return "finished"
+
+    belt = ToolBelt([], approver=_yes)
+    belt.action_lock = asyncio.Lock()
+    belt.tools["mcp_playwright_click"] = McpTool(
+        SlowConnection(),
+        {
+            "name": "browser_click",
+            "description": "Click",
+            "inputSchema": {"type": "object"},
+        },
+        "mcp_playwright_click",
+    )
+    call = asyncio.create_task(belt.invoke("mcp_playwright_click", {}))
+    await asyncio.to_thread(started.wait, 1)
+    call.cancel()
+    await asyncio.sleep(0.02)
+    assert belt.action_lock.locked()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert not belt.action_lock.locked()
+
+
 async def test_auto_approve_and_include(server: McpServerConfig) -> None:
     cfg = server.model_copy(update={"include": ["add"], "auto_approve": ["add"]})
 
@@ -125,6 +171,60 @@ def test_broken_server_is_reported_not_fatal(server: McpServerConfig) -> None:
     belt = ToolBelt([], approver=_yes, mcp_servers=[bad, server])
     assert len(belt.mcp_errors) == 1 and "bad" in belt.mcp_errors[0]
     assert "mcp_calc_add" in belt.tools
+
+
+def test_agent_closes_mcp_connections_when_tool_validation_fails(
+    server: McpServerConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Connection:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    connection = Connection()
+    tool = CurrentTimeTool()
+    tool.name = "mcp_calc_now"
+
+    def connect(_: list[McpServerConfig]):
+        return {"mcp_calc_now": tool}, [connection], []
+
+    monkeypatch.setattr("ghuumi.agent.mcp.connect_servers", connect)
+    config = GhuumiConfig(
+        backend=BackendConfig(name="echo", model="echo"),
+        agent=AgentConfig(mcp_servers=[server]),
+    )
+    backend = EchoBackend(config.backend)
+
+    def reject_tools(_: list[dict]) -> None:
+        raise ConfigError("tool validation failed")
+
+    monkeypatch.setattr(backend, "check_tools", reject_tools)
+    with pytest.raises(ConfigError, match="tool validation failed"):
+        ChatAgent(backend, config, approver=_yes)
+    assert connection.closed
+
+
+def test_tool_belt_closes_mcp_connections_after_later_initialization_failure(
+    server: McpServerConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Connection:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    connection = Connection()
+    tool = CurrentTimeTool()
+    tool.name = "mcp_calc_now"
+    monkeypatch.setattr(
+        "ghuumi.agent.mcp.connect_servers",
+        lambda _: ({"mcp_calc_now": tool}, [connection], []),
+    )
+    with pytest.raises(Exception, match="Unknown tool"):
+        ToolBelt(["not-registered"], approver=_yes, mcp_servers=[server])
+    assert connection.closed
 
 
 def test_server_needs_exactly_one_transport() -> None:

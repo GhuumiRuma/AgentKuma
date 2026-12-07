@@ -18,6 +18,8 @@
         <h1>Ghuumi</h1>
         <p id="version">local agent</p>
       </div>
+      <button id="sidebar-close" class="mobile-only secondary" type="button"
+              aria-label="Close controls">Close</button>
     </header>
 
     <section class="panel hidden" id="auth-panel">
@@ -122,9 +124,13 @@
       <a href="/docs" target="_blank" rel="noopener">API docs ↗</a>
     </footer>
   </aside>
+  <button id="sidebar-backdrop" class="sidebar-backdrop" type="button"
+          aria-label="Close controls" tabindex="-1"></button>
 
   <!-- ─────────────── Main: conversation ─────────────── -->
   <main id="main">
+    <button id="sidebar-toggle" class="mobile-only sidebar-toggle" type="button"
+            aria-controls="sidebar" aria-expanded="false">Controls</button>
     <div id="messages">
       <div class="empty-state">
         <h2>Ask anything</h2>

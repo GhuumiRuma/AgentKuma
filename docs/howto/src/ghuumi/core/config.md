@@ -108,7 +108,7 @@ With `generation.thinking: null` (the model's default) the preset is **not** app
 | `WorkspaceConfig` | `WorkspaceConfig(root: str \| None = None, allowed_commands: list[str] = ["python", "node", "npm", "npx", "dotnet"], allowed_shells: list[str] = [], command_timeout_s: int = 300, ...)` | The project folder and what it may run. Shell values are separately validated (`powershell`, `pwsh`, `cmd`) and do not relax `allowed_commands`. |
 | `program_name` | `program_name(raw: str) -> str` | Lower-cases a program name and strips one `.exe`, `.com`, `.cmd` or `.bat`, for allowlist checks: `"Python.EXE"` → `"python"`. |
 | `AgentConfig` | `AgentConfig(system_prompt: str = "You are Ghuumi, a precise and helpful assistant. …", max_history_tokens: int = 6144, memory_policy: str = "sliding_window", enabled_tools: list[str] = [], max_tool_iterations: int = 10, workspace: WorkspaceConfig = WorkspaceConfig(), expertise: list[Literal["coding", "playwright", "windows", "apis"]] = [], knowledge_files: list[str] = [], max_knowledge_chars: int = 6000, knowledge_indexes: list[str] = [], max_retrieved_chars: int = 6000)` | System prompt, history budget, memory policy, tools and their project folder, engineering guidance, knowledge packs and documentation indexes. Bounds: `max_tool_iterations` 1–100; `max_knowledge_chars` and `max_retrieved_chars` 0–24,000. |
-| `ServerConfig` | `ServerConfig(..., approval_timeout_s: float = 120.0, serve_ui: bool = True, api_key: str \| None = None)` | HTTP surface. Approval wait is 1–3600 seconds and fails closed. |
+| `ServerConfig` | `ServerConfig(..., approval_timeout_s: float = 120.0, tool_origins: list[str] = [], serve_ui: bool = True, api_key: str \| None = None)` | HTTP surface. Approval wait is 1–3600 seconds and fails closed. Tool origins are canonical HTTP(S) origins without path/query/credentials. Empty keys and whitespace-padded keys are rejected. |
 | `TelemetryConfig` | `TelemetryConfig(log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO", log_format: str = "console", metrics_enabled: bool = True, trace_file: str \| None = None)` | Logging and observability. A `mode="before"` validator, `_normalize_log_level`, strips and upper-cases a string level and maps `WARN` to `WARNING` and `FATAL` to `CRITICAL`. Any other name fails at load, not later inside uvicorn. |
 | `GhuumiConfig` | `GhuumiConfig(backend: BackendConfig = ..., generation: GenerationParams = ..., thinking_mode: ThinkingModeConfig = ..., agent: AgentConfig = ..., server: ServerConfig = ..., telemetry: TelemetryConfig = ...)` | The single object every subsystem reads; every section defaults to its own defaults. |
 | `GhuumiConfig.dump_yaml` | `dump_yaml(self) -> str` | The fully resolved config as YAML (`sort_keys=False`), for bug reports and run records. It does not redact anything: `backend.api_key` and `server.api_key` appear in plain text. |
@@ -161,6 +161,9 @@ The flag mapping is in `docs\howto\src\ghuumi\backends\llamacpp_server.md`.
   `cmd`. It enables `run_shell`, which still requires one approval per call.
 - `McpServerConfig.force_approval` overrides `auto_approve` for the whole server.
   Use it for Playwright so every browser action asks, regardless of tool metadata.
+- `server.tool_origins` is the trusted-host boundary for browser actions. The
+  default derives exact loopback origins. Named non-loopback hosts need an
+  explicit allowlist; `Origin`, scheme and `Host` must all agree.
 
 **Reserved fields, declared but not read by v0.2 code**
 

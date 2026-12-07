@@ -226,8 +226,9 @@ A sampling preset that is applied over `generation` only while thinking is on. R
 | `max_concurrent_requests` | `8` | Generations admitted at once, through an asyncio semaphore around every completion and stream. Further requests wait; there is no 429. Keep it ≥ `llama_server.parallel`. It must be ≥ 1, but nothing enforces that: `0` makes every generation wait forever, and a negative value fails at startup. `bench run` uses `--concurrency` instead. |
 | `request_timeout_s` | `600` | Not read. The wait for a loading backend is fixed at 600 s, after which requests get 503 `Backend is still loading.` |
 | `approval_timeout_s` | `120` | How long a web/desktop prepared action may wait. Expiry is a denial and never runs the action. |
+| `tool_origins` | `[]` | Exact trusted HTTP(S) origins for tool-enabled browser requests. Empty derives only loopback `localhost`, `127.0.0.1` and `[::1]` origins. A named non-loopback host requires an explicit list; wildcard and path-bearing values are rejected. |
 | `serve_ui` | `true` | Serves the web UI at `/` and `/static`. Set `false` for an API-only server. |
-| `api_key` | `null` | When set, chat, backend and approval POSTs require `Authorization: Bearer <api_key>`. Status routes remain open but redact credentials. The bundled UI accepts the key and keeps it in session storage for this tab. |
+| `api_key` | `null` | When set, chat, backend and approval POSTs require `Authorization: Bearer <api_key>`. Empty or whitespace-padded keys are invalid. Non-loopback workspace tools require a non-empty key. Status routes remain open but redact credentials; the bundled UI keeps the key in session storage for this tab. |
 
 ### `telemetry`
 

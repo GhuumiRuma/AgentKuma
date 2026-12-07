@@ -35,6 +35,7 @@ from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ghuumi import __version__
+from ghuumi.core.config import canonical_http_origin
 from ghuumi.core.errors import AuthError, ForbiddenError, GhuumiError, RequestError
 from ghuumi.core.logging import get_logger
 from ghuumi.core.registry import BACKENDS, TOOLS
@@ -72,27 +73,34 @@ async def require_auth(
     if not expected:
         return
     supplied = (authorization or "").removeprefix("Bearer ").strip()
-    if not secrets.compare_digest(supplied, expected):
+    if not secrets.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
         raise AuthError("Invalid or missing API key.", hint="Send 'Authorization: Bearer <key>'.")
 
 
 def require_tool_client(client_id: str | None, request: Request) -> str:
-    """Validate the random tab token and refuse cross-origin browser requests."""
+    """Validate the random tab token and exact trusted browser origin."""
     if client_id is None or _CLIENT_ID.fullmatch(client_id) is None:
         raise RequestError(
             "Tool-enabled chat needs a valid X-Ghuumi-Client header.",
             hint="Generate a cryptographically random token for this browser tab.",
         )
-    origin = request.headers.get("origin")
-    if origin:
-        parsed = urlsplit(origin)
-        expected_host = request.headers.get("host", "")
-        if (
-            parsed.scheme not in {"http", "https"}
-            or parsed.netloc.lower() != expected_host.lower()
-            or parsed.path not in {"", "/"}
-        ):
-            raise ForbiddenError("Cross-origin tool approval is not allowed.")
+    raw_origin = request.headers.get("origin")
+    if not raw_origin:
+        raise ForbiddenError(
+            "Tool actions require a browser Origin header from a trusted Ghuumi UI."
+        )
+    try:
+        origin = canonical_http_origin(raw_origin)
+    except ValueError as exc:
+        raise ForbiddenError("Cross-origin tool approval is not allowed.") from exc
+    state = get_state(request)
+    origin_host = urlsplit(origin).netloc.lower()
+    request_host = request.headers.get("host", "").lower()
+    if (
+        origin not in state.trusted_tool_origins()
+        or origin_host != request_host
+    ):
+        raise ForbiddenError("This browser origin is not trusted for tool actions.")
     return client_id
 
 

@@ -212,6 +212,22 @@ async def test_run_shell_is_opt_in_and_runs_only_the_prepared_script(
     )
 
 
+@windows_only
+async def test_cmd_preserves_quotes_around_project_paths(root: Path) -> None:
+    folder = root / "My Project"
+    folder.mkdir()
+    (folder / "quoted file.txt").write_text("quoted path worked", encoding="utf-8")
+    action = await make_shell_tool(root, allowed_shells=["cmd"]).prepare(
+        shell="cmd", script='type "My Project\\quoted file.txt"'
+    )
+    assert action.summary.splitlines()[0].endswith(
+        '/c type "My Project\\quoted file.txt"'
+    )
+    result = await action.apply()
+    assert "Command finished with exit code 0" in result
+    assert result.splitlines()[-1] == "quoted path worked"
+
+
 async def test_run_shell_rejects_bad_scripts_before_approval(root: Path) -> None:
     tool = make_shell_tool(root, allowed_shells=["pwsh"])
     for args, message in (

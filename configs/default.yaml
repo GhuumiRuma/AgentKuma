@@ -162,6 +162,7 @@ server:
   max_concurrent_requests: 8  # bounded admission; prevents CUDA OOM under load
   request_timeout_s: 600
   approval_timeout_s: 120     # pending web/desktop tool actions fail closed after this
+  tool_origins: []            # exact HTTP(S) origins; [] derives loopback-only defaults
   serve_ui: true
   api_key: null               # when set, clients must send Authorization: Bearer <key>
 

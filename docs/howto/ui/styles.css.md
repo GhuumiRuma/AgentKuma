@@ -73,6 +73,7 @@ There are four layers:
 | `button:disabled` | the **Load model** button while a swap runs (577) | faded, not-allowed cursor (123) |
 | `#approval-panel[data-status=...]` | `showApproval()` / `updateApproval()` | warning border and state label; green on completed, red on failed |
 | `.tool-workspace`, `.tool-list`, `.tool-errors` | `refreshInfo()` | safe metadata from `/v1/info`; long paths ellipsize and MCP failures stay visible |
+| `#sidebar.is-open`, `.sidebar-backdrop.is-open` | `setSidebarOpen()` | At ≤ 860 px, the desktop sidebar becomes an off-canvas drawer; the backdrop and close button make it keyboard and touch reachable. |
 
 The colour pairs that matter, as WCAG 2 contrast ratios (computed from the token values):
 

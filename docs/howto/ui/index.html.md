@@ -37,6 +37,8 @@ The action-aware shell adds:
   `#tool-errors`, populated from the safe `tool_access` metadata;
 - `#approval-panel`, whose summary and output are written with `textContent`;
   native **Deny** and **Approve** buttons expose explicit keyboard actions.
+- `#sidebar-toggle`, `#sidebar-close` and `#sidebar-backdrop`, which expose the
+  sidebar (including tool opt-in and API-key controls) at narrow widths.
 
 What v0.2 changed (`git --no-pager diff ui\index.html`):
 

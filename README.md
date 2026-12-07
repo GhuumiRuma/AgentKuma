@@ -155,6 +155,10 @@ and pre-execution check as other commands. Approval shows the exact script,
 interpreter and folder. The script runs with **your user permissions**; workspace
 path confinement is not a shell sandbox.
 
+Tool actions accept only a trusted browser origin. The local defaults allow the
+exact loopback UI origins. A server bound to a named non-loopback host needs a
+non-empty `server.api_key` and an explicit `server.tool_origins` list.
+
 Interactive browser tools come from Microsoft's Playwright MCP server; Ghuumi
 does not confuse the `playwright` prompt guidance with executable browser tools.
 Save this as `playwright-mcp.json`:
@@ -319,7 +323,7 @@ scripts/       setup.ps1 (install), verify.ps1 (layered self-check),
                get-llama-server.ps1 (inference engine), check_graders.py (grader proof),
                overnight.ps1 (frees the GPU and runs a long job while you sleep)
 docs/howto/    a page for every source file
-tests/         pytest suite (1490 tests), runs with no GPU in under a minute
+tests/         pytest suite (1502 tests), runs with no GPU in under a minute
 ```
 
 ## Requirements

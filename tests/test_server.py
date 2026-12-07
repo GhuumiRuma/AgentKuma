@@ -7,11 +7,14 @@ import threading
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 
 import httpx
 import pytest
 import uvicorn
+from fastapi import Request
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from ghuumi.agent.tools import ApprovalRequest
 from ghuumi.core.config import (
@@ -23,8 +26,10 @@ from ghuumi.core.config import (
     ThinkingModeConfig,
     WorkspaceConfig,
 )
-from ghuumi.core.errors import ConfigError
-from ghuumi.server.app import ApprovalBroker, create_app
+from ghuumi.core.errors import AuthError, ConfigError
+from ghuumi.server import app as server_app
+from ghuumi.server.app import ApprovalBroker, AppState, create_app
+from ghuumi.server.routes_chat import require_auth
 from ghuumi.server.schemas import ChatCompletionRequest
 
 ECHO_THOUGHT = (
@@ -144,6 +149,38 @@ def test_non_loopback_workspace_tools_require_an_api_key() -> None:
     )
     with pytest.raises(ConfigError, match="non-loopback server require server.api_key"):
         create_app(cfg)
+    with pytest.raises(ValidationError, match="api_key must be"):
+        ServerConfig(api_key="")
+
+
+def test_named_host_workspace_tools_require_an_explicit_origin(tmp_path: Path) -> None:
+    base = GhuumiConfig(
+        agent=AgentConfig(
+            enabled_tools=["write_file"],
+            workspace=WorkspaceConfig(root=str(tmp_path)),
+        ),
+        server=ServerConfig(host="ghuumi.example", api_key="secret"),
+    )
+    with pytest.raises(ConfigError, match="require server.tool_origins"):
+        create_app(base)
+    allowed = base.model_copy(
+        update={
+            "server": ServerConfig(
+                host="ghuumi.example",
+                api_key="secret",
+                tool_origins=["https://ghuumi.example/"],
+            )
+        }
+    )
+    assert allowed.server.tool_origins == ["https://ghuumi.example"]
+    create_app(allowed)
+
+
+def test_default_loopback_origins_match_browser_default_port_serialization() -> None:
+    state = AppState(GhuumiConfig(server=ServerConfig(port=80)))
+    assert state.trusted_tool_origins() == frozenset(
+        {"http://localhost", "http://127.0.0.1", "http://[::1]"}
+    )
 
 
 def test_get_metrics(test_client: TestClient) -> None:
@@ -222,6 +259,17 @@ def test_api_key_required_for_chat_completion() -> None:
         assert ok.status_code == 200
 
 
+async def test_api_key_comparison_accepts_non_ascii_without_raising() -> None:
+    cfg = GhuumiConfig(
+        backend=BackendConfig(name="echo", model="echo", extra={"delay_s": 0}),
+        server=ServerConfig(api_key="päss"),
+    )
+    request = Request({"type": "http", "app": create_app(cfg)})
+    await require_auth(request, "Bearer päss")
+    with pytest.raises(AuthError):
+        await require_auth(request, "Bearer pàss")
+
+
 def test_tool_access_requires_streaming_and_a_tab_token(tmp_path) -> None:
     cfg = GhuumiConfig(
         backend=BackendConfig(name="echo", model="echo", extra={"delay_s": 0}),
@@ -259,6 +307,127 @@ def test_tool_access_requires_streaming_and_a_tab_token(tmp_path) -> None:
         )
         assert cross_origin.status_code == 403
     assert not (tmp_path / "blocked.txt").exists()
+
+
+def test_tool_requests_require_an_exact_trusted_origin(tmp_path) -> None:
+    cfg = GhuumiConfig(
+        backend=BackendConfig(name="echo", model="echo", extra={"delay_s": 0}),
+        agent=AgentConfig(
+            enabled_tools=["write_file"],
+            workspace=WorkspaceConfig(root=str(tmp_path)),
+        ),
+    )
+    payload = {**chat_payload(stream=True), "enable_tools": True}
+    token = "a" * 64
+    with TestClient(create_app(cfg)) as client:
+        missing = client.post(
+            "/v1/chat/completions",
+            json=payload,
+            headers={"X-Ghuumi-Client": token},
+        )
+        assert missing.status_code == 403
+        for origin, host in (
+            ("http://attacker.invalid:8080", "attacker.invalid:8080"),
+            ("https://localhost:8080", "localhost:8080"),
+            ("http://localhost:8081", "localhost:8081"),
+        ):
+            refused = client.post(
+                "/v1/chat/completions",
+                json=payload,
+                headers={
+                    "X-Ghuumi-Client": token,
+                    "Origin": origin,
+                    "Host": host,
+                },
+            )
+            assert refused.status_code == 403
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json=payload,
+            headers={
+                "X-Ghuumi-Client": token,
+                "Origin": "http://localhost:8080",
+                "Host": "localhost:8080",
+            },
+        ) as allowed:
+            assert allowed.status_code == 200
+            allowed.read()
+
+
+async def test_tool_agent_initialization_does_not_block_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = GhuumiConfig(
+        backend=BackendConfig(
+            name="echo", model="echo", max_context_length=2048, extra={"delay_s": 0}
+        ),
+        agent=AgentConfig(
+            enabled_tools=["write_file"],
+            workspace=WorkspaceConfig(root=str(tmp_path)),
+        ),
+    )
+    real_chat_agent = server_app.ChatAgent
+
+    def slow_chat_agent(*args, **kwargs):
+        if kwargs.get("approver") is not None:
+            time.sleep(0.25)
+        return real_chat_agent(*args, **kwargs)
+
+    monkeypatch.setattr(server_app, "ChatAgent", slow_chat_agent)
+    state = AppState(cfg)
+    started = time.monotonic()
+    loading = asyncio.create_task(state._load())
+    await asyncio.sleep(0.03)
+    assert time.monotonic() - started < 0.15
+    assert not loading.done()
+    await loading
+    assert state.tool_agent is not None
+    await state.shutdown()
+
+
+async def test_cancelled_tool_agent_initialization_closes_the_abandoned_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = GhuumiConfig(
+        backend=BackendConfig(name="echo", model="echo", extra={"delay_s": 0}),
+        agent=AgentConfig(
+            enabled_tools=["write_file"],
+            workspace=WorkspaceConfig(root=str(tmp_path)),
+        ),
+    )
+    real_chat_agent = server_app.ChatAgent
+    started = threading.Event()
+
+    class Tools:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class Abandoned:
+        def __init__(self) -> None:
+            self.tools = Tools()
+
+    abandoned = Abandoned()
+
+    def delayed_chat_agent(*args, **kwargs):
+        if kwargs.get("approver") is None:
+            return real_chat_agent(*args, **kwargs)
+        started.set()
+        time.sleep(0.1)
+        return abandoned
+
+    monkeypatch.setattr(server_app, "ChatAgent", delayed_chat_agent)
+    state = AppState(cfg)
+    loading = asyncio.create_task(state._load())
+    await asyncio.to_thread(started.wait, 1)
+    loading.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await loading
+    assert abandoned.tools.closed
+    if state.backend is not None:
+        await state.backend.aclose()
 
 
 def test_ordinary_http_chat_never_executes_configured_actions(tmp_path) -> None:
@@ -539,8 +708,19 @@ def test_ui_assets_are_served_with_browser_safe_types(test_client: TestClient) -
         assert response.status_code == 200, path
         assert response.headers["content-type"].split(";")[0] == mime, path
     shell = test_client.get("/")
-    for element in ("api-key", "enable-tools", "approval-panel", "approve-action", "deny-action"):
+    for element in (
+        "api-key",
+        "enable-tools",
+        "approval-panel",
+        "approve-action",
+        "deny-action",
+        "sidebar-toggle",
+        "sidebar-close",
+        "sidebar-backdrop",
+    ):
         assert f'id="{element}"' in shell.text
     script = test_client.get("/static/app.js").text
     assert "/v1/approvals/" in script
     assert "enable_tools:" in script
+    assert '["approving", "running"]' in script
+    assert '["approving", "denying"].includes(state.approval.status)' in script

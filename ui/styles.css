@@ -55,6 +55,7 @@ body {
 .brand .mark { font-size: 26px; color: var(--accent); line-height: 1; }
 .brand h1 { font-size: 16px; font-weight: 650; letter-spacing: -0.2px; }
 .brand p { font-size: 11px; color: var(--text-faint); font-family: var(--mono); }
+.brand .mobile-only { margin-left: auto; }
 
 .panel { display: flex; flex-direction: column; gap: 9px; }
 
@@ -113,7 +114,7 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 13p
 input[type="range"]::-moz-range-thumb { width: 13px; height: 13px; border: none;
   border-radius: 50%; background: var(--accent); cursor: pointer; }
 
-textarea, input[type="text"], select {
+textarea, input[type="text"], input[type="password"], select {
   width: 100%;
   background: var(--bg-input);
   border: 1px solid var(--border);
@@ -156,6 +157,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 /* ───────────────────────── Main ───────────────────────── */
 
 #main { display: flex; flex-direction: column; min-width: 0; }
+.mobile-only, .sidebar-backdrop { display: none; }
 
 #messages { flex: 1; overflow-y: auto; padding: 28px 0 10px; scroll-behavior: smooth; }
 
@@ -277,6 +279,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   border-color: rgba(242, 85, 90, .5);
 }
 .approval-panel[data-status="failed"] .approval-state { color: var(--err); }
+.approval-panel[data-status="interrupted"] {
+  border-color: rgba(232, 179, 57, .58);
+}
+.approval-panel[data-status="interrupted"] .approval-state { color: var(--warn); }
 
 /* Thinking: the model's reasoning, shown above the answer. Plain text in a
    fixed-height scroller, so a 20,000-token thought never shoves the answer
@@ -331,7 +337,44 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
 @media (max-width: 860px) {
   #app { grid-template-columns: 1fr; }
-  #sidebar { display: none; }
+  .mobile-only { display: inline-flex; }
+  #sidebar {
+    display: flex;
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 40;
+    width: min(320px, 88vw);
+    max-width: 100vw;
+    transform: translateX(-102%);
+    box-shadow: 18px 0 42px rgba(0, 0, 0, .5);
+    transition: transform .2s ease-out;
+  }
+  #sidebar.is-open { transform: translateX(0); }
+  .sidebar-backdrop.is-open {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: rgba(0, 0, 0, .56);
+  }
+  .sidebar-toggle {
+    position: fixed;
+    z-index: 20;
+    top: 12px;
+    left: 12px;
+    align-items: center;
+    min-height: 34px;
+    background: var(--bg-elevated);
+    color: var(--text);
+    border: 1px solid var(--border);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, .3);
+  }
+  body.sidebar-open { overflow: hidden; }
   .approval-panel { width: calc(100% - 24px); }
   .approval-heading { flex-direction: column; gap: 4px; }
   .approval-tool { text-align: left; }

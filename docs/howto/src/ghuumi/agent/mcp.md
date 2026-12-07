@@ -16,10 +16,16 @@ MCP is the common way to plug in files, databases, browsers, SaaS APIs and more.
 - `ToolBelt` calls `connect_servers()` when there is an approver. A server that fails to start or list is reported in `ToolBelt.mcp_errors` (printed by `ghuumi chat`) and skipped; the chat still starts.
 - **Every call asks you first by default.** The summary shows the server, the exact tool and its arguments, but never its command-line, URL, environment or headers. Tools named in `auto_approve` run unasked unless `force_approval` is true. A server's own "read-only" hints are ignored because the server is untrusted. The web/desktop request clone additionally forces every MCP tool through approval, even an auto-approved one.
 - Results are untrusted text, escaped and size-capped like any tool result.
+- Calls run in a worker thread. Cancellation remains attached until the
+  blocking JSON-RPC call settles, preserving the server's shared action lock.
+  MCP initialization is likewise constructed off the ASGI event loop.
 - A plain HTTP/OpenAI request has no approver and no MCP tools. A same-origin web
   request that sets `enable_tools`, carries a random tab token and has a
   configured workspace receives a request-local approver. Terminal chat uses its
   Rich prompt. Evals and benchmarks still withhold MCP tools.
+- If an agent fails after a server connection is acquired (for example because
+  the selected backend cannot call tools), the partially built belt closes all
+  MCP connections before the error is reported.
 - `include` limits which of a server's tools are offered; many tools cost context.
 
 ## Config

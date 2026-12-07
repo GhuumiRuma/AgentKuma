@@ -34,6 +34,14 @@ Running programs is also the riskiest thing an agent can do, so the tool is shap
   and `pwsh`. `run_shell` is registered only when `allowed_shells` is non-empty
   or the CLI receives `--shell`; it never makes those names valid for
   `run_command`.
+- **`cmd` keeps its approved script line.** `run_shell(shell="cmd")` passes
+  the interpreter and `/c` prefix with the resolved executable, then appends
+  the exact script to a Windows command line. This avoids list-quoting embedded
+  quotes around paths such as `type "My Project\file.txt"`. PowerShell remains
+  an argv invocation.
+- **Cancellation waits for cleanup.** Shell and regular command workers set a
+  cancel event and are awaited until `_run` has ended its process tree. The
+  server cannot release its action lock while that cleanup is still underway.
 - **Allowed programs only**, found where a file the agent wrote cannot pose as one.
 - **No secrets** from your environment.
 - **Nothing left running** after the time limit (on macOS and BSD, except programs that detach themselves).

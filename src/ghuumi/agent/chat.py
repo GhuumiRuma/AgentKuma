@@ -75,20 +75,24 @@ class ChatAgent:
             approver=approver,
             mcp_servers=config.agent.mcp_servers,
         )
-        if self.tools.withheld:
-            logger.warning(
-                "not offering %s: they need approval, and nobody here can give it",
-                ", ".join(self.tools.withheld),
-            )
-        self._specs = self.tools.specs() if self.tools else None
-        # The chat template renders the declarations into the prompt, so they
-        # use context too; estimated like the default token counter, rounded up.
-        self._tool_tokens = 0
-        if self._specs:
-            backend.check_tools(self._specs)
-            self._tool_tokens = int(len(json.dumps(self._specs)) / 3) + 150
-        self.knowledge = [load_pack(Path(path)) for path in config.agent.knowledge_files]
-        self.indexes = [open_index(Path(path)) for path in config.agent.knowledge_indexes]
+        try:
+            if self.tools.withheld:
+                logger.warning(
+                    "not offering %s: they need approval, and nobody here can give it",
+                    ", ".join(self.tools.withheld),
+                )
+            self._specs = self.tools.specs() if self.tools else None
+            # The chat template renders the declarations into the prompt, so they
+            # use context too; estimated like the default token counter, rounded up.
+            self._tool_tokens = 0
+            if self._specs:
+                backend.check_tools(self._specs)
+                self._tool_tokens = int(len(json.dumps(self._specs)) / 3) + 150
+            self.knowledge = [load_pack(Path(path)) for path in config.agent.knowledge_files]
+            self.indexes = [open_index(Path(path)) for path in config.agent.knowledge_indexes]
+        except BaseException:
+            self.tools.close()
+            raise
 
     # -- prompt assembly ----------------------------------------------------
 

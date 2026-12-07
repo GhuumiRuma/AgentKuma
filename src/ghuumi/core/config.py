@@ -23,6 +23,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -180,6 +181,34 @@ def program_name(raw: str) -> str:
     return name
 
 
+def canonical_http_origin(raw: str) -> str:
+    """Normalize a complete HTTP(S) origin, rejecting paths and credentials."""
+    try:
+        parsed = urlsplit(raw.strip())
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{raw!r} is not a valid HTTP origin") from exc
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or parsed.hostname in {"*", "0.0.0.0", "::"}
+    ):
+        raise ValueError(
+            f"{raw!r} is not a complete HTTP(S) origin without path, query or credentials"
+        )
+    host = parsed.hostname.lower()
+    shown_host = f"[{host}]" if ":" in host else host
+    scheme = parsed.scheme.lower()
+    default_port = 80 if scheme == "http" else 443
+    shown_port = f":{port}" if port and port != default_port else ""
+    return f"{scheme}://{shown_host}{shown_port}"
+
+
 class WorkspaceConfig(_Base):
     """The project folder the agent may work in, and what it may run there.
 
@@ -304,8 +333,23 @@ class ServerConfig(_Base):
     max_concurrent_requests: int = 8
     request_timeout_s: float = 600.0
     approval_timeout_s: float = Field(default=120.0, ge=1.0, le=3600.0)
+    # Exact origins allowed to start and resolve tool actions. Empty keeps the
+    # conservative loopback-only defaults derived by AppState.
+    tool_origins: list[str] = Field(default_factory=list)
     serve_ui: bool = True
     api_key: str | None = None  # when set, requests must send a matching bearer token
+
+    @field_validator("api_key")
+    @classmethod
+    def _usable_api_key(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or value != value.strip()):
+            raise ValueError("api_key must be a non-empty key without leading/trailing spaces")
+        return value
+
+    @field_validator("tool_origins")
+    @classmethod
+    def _canonical_tool_origins(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(canonical_http_origin(origin) for origin in value))
 
 
 class TelemetryConfig(_Base):
@@ -480,11 +524,11 @@ def env_overrides(environ: dict[str, str] | None = None) -> dict[str, Any]:
     ``GHUUMI_BACKEND__MODEL=Qwen/Qwen2.5-1.5B-Instruct``
         -> ``{"backend": {"model": "Qwen/Qwen2.5-1.5B-Instruct"}}``
     """
-    environ = os.environ if environ is None else environ
+    source = os.environ if environ is None else environ
     known_sections = set(GhuumiConfig.model_fields)
     out: dict[str, Any] = {}
 
-    for key, raw in environ.items():
+    for key, raw in source.items():
         if not key.startswith(ENV_PREFIX):
             continue
         path = key[len(ENV_PREFIX) :].lower().split(ENV_NESTED_DELIMITER)

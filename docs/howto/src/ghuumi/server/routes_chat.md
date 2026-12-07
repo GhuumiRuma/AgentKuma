@@ -32,6 +32,9 @@ cryptographically random `X-Ghuumi-Client` tab token, and `stream: true`. The
 route clones the configured tool agent, pauses each side effect in
 `ApprovalBroker`, and sends the immutable action over SSE. Only that tab can
 resolve it. Evals and custom clients that omit the opt-in stay tool-free.
+The request must also carry an exact `Origin` that is in the configured trusted
+origin set and whose host matches `Host`. An attacker cannot make a DNS-rebound
+Origin trusted merely by choosing a matching `Host` header.
 
 ## Why it exists
 
@@ -82,7 +85,8 @@ data: [DONE]
 
 1. The browser creates a random 32-byte `X-Ghuumi-Client` value in page memory.
    A reload gets a new identity and abandons any old stream. A tool-enabled
-   body must set `"stream": true` and `"enable_tools": true`.
+   body must set `"stream": true` and `"enable_tools": true`, and the request
+   must carry its trusted exact `Origin`.
 2. `Tool.prepare()` validates the call and returns an immutable `Action`.
 3. `ApprovalBroker` stores a random ID with the prepared request, request ID,
    client token and expiry, then emits:
@@ -98,11 +102,14 @@ data: [DONE]
    is never prepared again for that ID.
 6. Disconnect, stream cancellation and server shutdown resolve pending actions
    as false. Approved actions share `AppState.action_lock`, so one workspace or
-   browser cannot be mutated concurrently by multiple requests.
+   browser cannot be mutated concurrently by multiple requests. If a client
+   cancels after approval, the lock stays held while the command/MCP worker
+   confirms cleanup; only pending, unapproved actions are recorded as not run.
 
-The `Origin` header must match the request Host. A non-browser CLI may omit
-Origin, but it still needs a valid random client token and a way to approve the
-stream. Tool access on a non-loopback server also requires `server.api_key`.
+The `Origin` header must be present, trusted, and match the request Host,
+including the scheme in the origin allowlist. Tool access on a non-loopback
+server requires a non-empty `server.api_key`; a named host also requires
+explicit `server.tool_origins`.
 
 - Frames carry the backend's chunks in order; the route never reorders them. Reasoning precedes content because models think first.
 - A chunk with both fields becomes one frame with both keys.

@@ -49,6 +49,7 @@ discovered automatically through the ``ghuumi.tools`` entry-point group.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import datetime as _dt
 import json
@@ -233,28 +234,37 @@ class ToolBelt:
         self.mcp_errors: list[str] = []
         self.mcp_connections: list[Any] = []
         self.workspace: Workspace | None = None
-        if mcp_servers:
-            if approver is None:
-                self.withheld.extend(f"mcp:{s.name}" for s in mcp_servers)
-            else:
-                from ghuumi.agent.mcp import connect_servers
+        try:
+            if mcp_servers:
+                if approver is None:
+                    self.withheld.extend(f"mcp:{s.name}" for s in mcp_servers)
+                else:
+                    from ghuumi.agent.mcp import connect_servers
 
-                found, self.mcp_connections, self.mcp_errors = connect_servers(list(mcp_servers))
-                self.tools.update(found)
-                for line in self.mcp_errors:
-                    logger.warning(line)
-        for name in dict.fromkeys(names):
-            cls = TOOLS.get(name)
-            gated = not getattr(cls, "read_only", True) or getattr(cls, "needs_workspace", False)
-            if gated and approver is None:
-                self.withheld.append(name)
-                continue
-            if getattr(cls, "needs_workspace", False):
-                if self.workspace is None:
-                    self.workspace = _open_workspace(workspace)
-                self.tools[name] = cls(self.workspace)
-            else:
-                self.tools[name] = cls()
+                    found, self.mcp_connections, self.mcp_errors = connect_servers(
+                        list(mcp_servers)
+                    )
+                    self.tools.update(found)
+                    for line in self.mcp_errors:
+                        logger.warning(line)
+            for name in dict.fromkeys(names):
+                cls = TOOLS.get(name)
+                gated = (
+                    not getattr(cls, "read_only", True)
+                    or getattr(cls, "needs_workspace", False)
+                )
+                if gated and approver is None:
+                    self.withheld.append(name)
+                    continue
+                if getattr(cls, "needs_workspace", False):
+                    if self.workspace is None:
+                        self.workspace = _open_workspace(workspace)
+                    self.tools[name] = cls(self.workspace)
+                else:
+                    self.tools[name] = cls()
+        except BaseException:
+            self.close()
+            raise
 
     def __bool__(self) -> bool:
         return bool(self.tools)
@@ -316,9 +326,21 @@ class ToolBelt:
             return declined(name)
         logger.info("tool call approved: %s", name)
         if self.action_lock is None:
-            return await tool.safe_apply(action)
+            return await self._apply(tool, action)
         async with self.action_lock:
-            return await tool.safe_apply(action)
+            return await self._apply(tool, action)
+
+    @staticmethod
+    async def _apply(tool: Tool, action: Action) -> str:
+        """Keep a cancelling caller attached until the action settles."""
+        worker = asyncio.create_task(tool.safe_apply(action))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await worker
+            raise
 
 
 def _open_workspace(config: WorkspaceConfig | None) -> Workspace:

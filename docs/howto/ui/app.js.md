@@ -243,6 +243,17 @@ What the numbers mean (`_stream_sse`, `src\ghuumi\server\routes_chat.py:113-210`
 |---|---|
 | 400 `RequestError` (e.g. empty `messages`) | error row `**Request failed:** <message>` |
 | 401 `AuthError` | reveal the API-access panel; the key is stored only in `sessionStorage` and sent as a bearer token |
+
+Approval HTTP acknowledgements are conditional updates. They change the card
+only while it is still `pending`; an SSE `completed` or `failed` result that
+arrives first remains authoritative. Stop while `running` shows **outcome
+unknown** instead of claiming that an approved action did not run; only a
+still-pending action is labelled cancelled.
+
+At widths below 861 px, `setSidebarOpen()` makes the same sidebar a keyboard
+reachable drawer. It focuses **Close controls**, marks the main conversation
+inert while open, closes on Escape/backdrop, and restores focus to **Controls**.
+Authentication failures open this drawer before focusing the API-key field.
 | 503 `BackendError` from `ensure_ready()` | `Backend failed to load: …`, or `Backend is still loading.` after waiting 600 s |
 | 422 FastAPI validation (a value out of range) | `Request failed: HTTP 422`. The body has `detail`, not `error.message`. |
 | In-band `error` frame after streaming began (e.g. `ContextLengthExceededError` under `agent.memory_policy: none`, an upstream failure) | its message as an error row; the partial reply is discarded |

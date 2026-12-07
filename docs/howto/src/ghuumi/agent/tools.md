@@ -42,7 +42,9 @@ model asks for a tool call
 - **Shared changes are serialized.** The server's tool belts share an
   `action_lock`; one approved shell/file/MCP action finishes before another
   changes the same workspace or browser. Approval waiting itself does not hold
-  that lock.
+  that lock. Cancellation waits for the action's cleanup-aware worker to
+  settle before releasing it, so a backend swap or later action cannot overlap
+  a still-running command or threaded MCP request.
 - **The summary is the contract.** `prepare()` must describe what `apply` will really do: the diff, or the exact program and folder. It must not repeat the model's own description. The user approves the summary, so a tool whose summary hides an effect breaks the safety property.
 - **Errors are text.** Timeouts, `ToolError`s and unexpected exceptions all come back as `ERROR: ...` strings the model reads and can correct, rather than exceptions that end the conversation.
 - **The caps are safety, not polish.** The loop is driven by a sampler. `agent.max_tool_iterations` bounds the rounds per message (default 10), at most 16 calls of one reply run (the rest get `NOT RUN`), each tool has a `timeout_s`, and each result is cut to `agent.workspace.max_output_chars`.

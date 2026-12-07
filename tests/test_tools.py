@@ -258,6 +258,41 @@ async def test_request_belt_can_force_an_auto_approved_mcp_style_tool() -> None:
     assert asked[0].summary == 'mcp_browser_click({"selector": "#save"})'
 
 
+async def test_cancellation_holds_the_action_lock_until_cleanup_finishes() -> None:
+    started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    class SlowChangeTool(ChangeTool):
+        async def prepare(self, **kwargs: Any) -> Action:
+            async def apply() -> str:
+                started.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    cleanup_started.set()
+                    await asyncio.sleep(0.05)
+                    cleaned.set()
+                    raise
+
+            return Action("Slow change", apply)
+
+    answer, _ = approver(True)
+    lock = asyncio.Lock()
+    belt = ToolBelt([], approver=answer)
+    belt.action_lock = lock
+    belt.tools["change"] = SlowChangeTool()
+    running = asyncio.create_task(belt.invoke("change", {}))
+    await started.wait()
+    running.cancel()
+    await cleanup_started.wait()
+    assert lock.locked()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert cleaned.is_set()
+    assert not lock.locked()
+
+
 def test_tools_that_change_things_are_offered_only_with_an_approver(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(TOOLS._items, "change", ChangeTool)
     belt = ToolBelt(["change", "current_time", "change"])

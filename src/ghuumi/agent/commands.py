@@ -272,14 +272,9 @@ class RunCommandTool(Tool):
                 raise ToolError(f"{changed}.")
 
         async def apply() -> str:
-            cancel = threading.Event()
-            try:
-                outcome = await asyncio.to_thread(
-                    _run, full, cwd, env, limit, cancel, self.workspace.config.max_output_chars, check
-                )
-            except BaseException:
-                cancel.set()  # cancelled or exiting: the runner thread notices and stops the program
-                raise
+            outcome = await _run_async(
+                full, cwd, env, limit, self.workspace.config.max_output_chars, check
+            )
             return _report(outcome, shown, where, limit)
 
         return Action(summary, apply)
@@ -409,9 +404,13 @@ class RunShellTool(Tool):
         env = build_env(self.workspace.root)
         program = self._interpreter(shell, env["PATH"])
         args = self._arguments(shell, raw_script)
-        full = [str(program), *args]
+        full: list[str] | str
+        if shell == "cmd":
+            full = f"{display_command([str(program), *args[:-1]])} {raw_script}"
+        else:
+            full = [str(program), *args]
         where = "." if cwd_shown == "." else cwd_shown
-        shown = display_command(full)
+        shown = full if isinstance(full, str) else display_command(full)
         summary = "\n".join(
             [
                 f"$ {shown}",
@@ -442,21 +441,9 @@ class RunShellTool(Tool):
                 raise ToolError(f"{changed}.")
 
         async def apply() -> str:
-            cancel = threading.Event()
-            try:
-                outcome = await asyncio.to_thread(
-                    _run,
-                    full,
-                    cwd,
-                    env,
-                    limit,
-                    cancel,
-                    self.workspace.config.max_output_chars,
-                    check,
-                )
-            except BaseException:
-                cancel.set()
-                raise
+            outcome = await _run_async(
+                full, cwd, env, limit, self.workspace.config.max_output_chars, check
+            )
             return _report(outcome, shown, where, limit)
 
         return Action(summary, apply)
@@ -658,8 +645,33 @@ def _pump(stream: IO[bytes], capture: _Capture) -> None:
             capture.feed(data)
 
 
+async def _run_async(
+    argv: list[str] | str,
+    cwd: Path,
+    env: dict[str, str],
+    limit_s: float,
+    max_chars: int,
+    check: Callable[[], None] | None = None,
+) -> _Outcome:
+    """Run in a worker and, on cancellation, wait until process cleanup finishes."""
+    cancel = threading.Event()
+    worker = asyncio.create_task(
+        asyncio.to_thread(_run, argv, cwd, env, limit_s, cancel, max_chars, check)
+    )
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        cancel.set()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await worker
+        raise
+    except BaseException:
+        cancel.set()
+        raise
+
+
 def _run(
-    argv: list[str],
+    argv: list[str] | str,
     cwd: Path,
     env: dict[str, str],
     limit_s: float,
@@ -711,7 +723,9 @@ def _run(
     return _Outcome(status, exit_code, time.monotonic() - started, capture.text(max_chars))
 
 
-def _start(argv: list[str], cwd: Path, env: dict[str, str], job: Any) -> subprocess.Popen:
+def _start(
+    argv: list[str] | str, cwd: Path, env: dict[str, str], job: Any
+) -> subprocess.Popen:
     """Start the program; on Windows, inside `job` before it runs a single instruction."""
     try:
         proc = subprocess.Popen(
@@ -724,7 +738,8 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str], job: Any) -> subproc
             **_POPEN_OPTIONS,
         )
     except OSError as exc:
-        raise ToolError(f"could not start {argv[0]}: {exc.strerror or exc}") from exc
+        program = argv if isinstance(argv, str) else argv[0]
+        raise ToolError(f"could not start {program}: {exc.strerror or exc}") from exc
     if job is None:
         return proc
     try:

@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from ghuumi.core.config import (
     CONFIG_DIR,
     GhuumiConfig,
+    ServerConfig,
     WorkspaceConfig,
     config_file,
     deep_merge,
@@ -36,6 +37,30 @@ class TestConfigDefaults:
         assert cfg.allowed_shells == ["powershell", "pwsh", "cmd"]
         with pytest.raises(ValidationError, match="not a supported shell"):
             WorkspaceConfig(allowed_shells=["bash"])
+
+    def test_tool_origins_are_complete_exact_http_origins(self) -> None:
+        cfg = ServerConfig(
+            tool_origins=[
+                "http://LOCALHOST:8080/",
+                "https://ghuumi.example/",
+                "https://secure.example:443/",
+                "http://localhost:8080",
+            ]
+        )
+        assert cfg.tool_origins == [
+            "http://localhost:8080",
+            "https://ghuumi.example",
+            "https://secure.example",
+        ]
+        for invalid in (
+            "*",
+            "http://0.0.0.0:8080",
+            "https://ghuumi.example/path",
+            "https://user:pass@ghuumi.example",
+            "file:///tmp/ghuumi",
+        ):
+            with pytest.raises(ValidationError, match="HTTP"):
+                ServerConfig(tool_origins=[invalid])
 
     def test_yaml_profiles_load_for_every_profile(self) -> None:
         profiles = list_profiles()

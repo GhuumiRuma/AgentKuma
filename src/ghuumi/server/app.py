@@ -35,7 +35,12 @@ from ghuumi import __version__
 from ghuumi.agent.chat import ChatAgent
 from ghuumi.agent.tools import WORKSPACE_TOOLS, ApprovalRequest, Approver
 from ghuumi.backends.base import Backend
-from ghuumi.core.config import REPO_ROOT, GhuumiConfig, load_config
+from ghuumi.core.config import (
+    REPO_ROOT,
+    GhuumiConfig,
+    canonical_http_origin,
+    load_config,
+)
 from ghuumi.core.errors import BackendError, ConfigError, GhuumiError
 from ghuumi.core.logging import get_logger, setup_logging
 from ghuumi.core.registry import BACKENDS
@@ -289,9 +294,23 @@ class AppState:
                 # Before load: a bad knowledge pack must not leave a model holding memory.
                 agent = ChatAgent(backend, self.config)
                 if self._web_tools_configured():
-                    tool_agent = ChatAgent(
-                        backend, self.config, approver=_deny_web_action
+                    tool_worker = asyncio.create_task(
+                        asyncio.to_thread(
+                            ChatAgent,
+                            backend,
+                            self.config,
+                            approver=_deny_web_action,
+                        )
                     )
+                    try:
+                        tool_agent = await asyncio.shield(tool_worker)
+                    except asyncio.CancelledError:
+                        with contextlib.suppress(
+                            asyncio.CancelledError, Exception
+                        ):
+                            abandoned = await tool_worker
+                            abandoned.tools.close()
+                        raise
                 await backend.load()
                 self.backend = backend
                 self.agent = agent
@@ -358,6 +377,24 @@ class AppState:
             "mcp_servers": [server.name for server in self.config.agent.mcp_servers],
             "errors": list(agent.tools.mcp_errors),
         }
+
+    def trusted_tool_origins(self) -> frozenset[str]:
+        """Exact browser origins allowed to start and resolve tool actions."""
+        configured = self.config.server.tool_origins
+        if configured:
+            return frozenset(configured)
+        host = self.config.server.host.strip("[]").lower()
+        if host in {"", "0.0.0.0", "::", "localhost", "127.0.0.1", "::1"}:
+            port = self.config.server.port
+            return frozenset(
+                canonical_http_origin(origin)
+                for origin in (
+                    f"http://localhost:{port}",
+                    f"http://127.0.0.1:{port}",
+                    f"http://[::1]:{port}",
+                )
+            )
+        return frozenset()
 
     async def ensure_ready(self, timeout_s: float = 600.0) -> ChatAgent:
         """Await model readiness, raising a useful error if it failed."""
@@ -430,11 +467,25 @@ def create_app(config: GhuumiConfig | None = None) -> FastAPI:
             or set(config.agent.enabled_tools).intersection({*WORKSPACE_TOOLS, "run_shell"})
         )
         and config.server.host not in {"127.0.0.1", "localhost", "::1"}
-        and config.server.api_key is None
+        and not config.server.api_key
     ):
         raise ConfigError(
             "Workspace tools on a non-loopback server require server.api_key.",
             hint="Bind to 127.0.0.1, or set server.api_key before enabling workspace tools.",
+        )
+    if (
+        config.agent.workspace.root
+        and (
+            config.agent.mcp_servers
+            or set(config.agent.enabled_tools).intersection({*WORKSPACE_TOOLS, "run_shell"})
+        )
+        and config.server.host.strip("[]").lower()
+        not in {"", "0.0.0.0", "::", "localhost", "127.0.0.1", "::1"}
+        and not config.server.tool_origins
+    ):
+        raise ConfigError(
+            "Workspace tools on a named host require server.tool_origins.",
+            hint="List the exact browser origin, for example https://ghuumi.example.",
         )
 
     @contextlib.asynccontextmanager

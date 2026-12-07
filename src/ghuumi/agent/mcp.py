@@ -282,7 +282,18 @@ class McpTool(Tool):
     async def run(self, **kwargs: Any) -> str:
         import asyncio
 
-        return await asyncio.to_thread(self.conn.call_tool, self.remote_name, kwargs)
+        worker = asyncio.create_task(
+            asyncio.to_thread(self.conn.call_tool, self.remote_name, kwargs)
+        )
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # The blocking JSON-RPC call cannot be interrupted safely here.
+            # Keep the caller action pending until it finishes, so a later
+            # command or backend swap cannot overlap it.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await worker
+            raise
 
     async def prepare(self, **kwargs: Any) -> Action:
         shown = json.dumps(kwargs, ensure_ascii=False, sort_keys=True, default=str)

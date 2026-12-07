@@ -15,7 +15,9 @@
 `create_app(config)` builds the ASGI app in this order:
 
 1. `setup_logging(config.telemetry.log_level, fmt=config.telemetry.log_format)`.
-2. Refuse workspace tools on a non-loopback host unless `server.api_key` is set.
+2. Refuse workspace tools on a non-loopback host unless a non-empty
+   `server.api_key` is set, and require explicit `server.tool_origins` for a
+   named non-loopback host.
 3. A lifespan that calls `AppState.start_loading()` on startup and `AppState.shutdown()` on exit.
 4. `app.state.ghuumi = AppState(config)`.
 5. CORS middleware.
@@ -56,6 +58,9 @@ Each opted-in streaming request clones the latter with its own approver. The
 clone shares backend and MCP connections, not mutable approval state. A process
 wide `action_lock` serializes approved side effects, while `ApprovalBroker`
 owns random, expiring, single-use records bound to both request and client.
+The tool-capable `ChatAgent` is constructed in a worker thread so a slow MCP
+server cannot block health/status requests. Both `ToolBelt` and `ChatAgent`
+close acquired MCP connections when later validation fails during construction.
 
 **One error contract.** Domain errors carry their own `http_status` and `hint`, so a single handler maps every one to `{"error": {"message", "type", "hint"}}` without leaking stack traces. The full table is in `docs\howto\src\ghuumi\core\errors.md`.
 
@@ -123,6 +128,7 @@ If the new backend fails:
 | `ApprovalBroker` | `ApprovalBroker(timeout_s: float)` | Single-use web decisions; stores no action after resolution or expiry. |
 | `AppState.request_agent` | `request_agent(approver) -> ChatAgent` | Clone the tool template with one request's approver, action lock, and forced MCP approval. |
 | `AppState.tool_access` | `tool_access() -> dict` | Safe UI metadata: workspace, tool names and MCP names/errors, never connection commands or credentials. |
+| `AppState.trusted_tool_origins` | `trusted_tool_origins() -> frozenset[str]` | Explicit `server.tool_origins`, or exact loopback origins derived from the configured port. |
 | `AppState.ready` | `ready -> bool` (property) | `agent is not None and load_error is None`. |
 | `AppState.start_loading` | `start_loading(self) -> None` | Schedule `_load()` as a task, once. |
 | `AppState.ensure_ready` | `async ensure_ready(self, timeout_s: float = 600.0) -> ChatAgent` | Start the load if needed, wait (shielded) up to `timeout_s`, and return the agent. Otherwise raise `BackendError`: `Backend failed to load: ...` (hint: check the logs or try `--backend echo`) or `Backend is still loading.` (hint: `Retry in a few seconds.`). |

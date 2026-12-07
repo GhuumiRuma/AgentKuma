@@ -73,9 +73,30 @@ function requestHeaders(includeContentType = false) {
   return headers;
 }
 
+function isNarrowLayout() {
+  return window.matchMedia("(max-width: 860px)").matches;
+}
+
+function setSidebarOpen(open, focus = true) {
+  const show = open && isNarrowLayout();
+  $("sidebar").classList.toggle("is-open", show);
+  $("sidebar-backdrop").classList.toggle("is-open", show);
+  $("sidebar-toggle").setAttribute("aria-expanded", String(show));
+  $("main").inert = show;
+  $("sidebar").inert = isNarrowLayout() && !show;
+  document.body.classList.toggle("sidebar-open", show);
+  if (!focus) return;
+  if (show) {
+    $("sidebar-close").focus();
+  } else if (isNarrowLayout()) {
+    $("sidebar-toggle").focus();
+  }
+}
+
 function showAuthPrompt(message) {
   $("auth-panel").classList.remove("hidden");
   $("auth-message").textContent = message;
+  if (isNarrowLayout()) setSidebarOpen(true, false);
   $("api-key").focus();
 }
 
@@ -288,6 +309,8 @@ function updateApproval(status, approvalId, callId, output) {
 
   const labels = {
     pending: "Approval required",
+    approving: "Approval in progress",
+    denying: "Denial in progress",
     approved: "Approved · running",
     running: "Running",
     denied: "Denied · nothing ran",
@@ -295,9 +318,12 @@ function updateApproval(status, approvalId, callId, output) {
     completed: "Completed",
     failed: "Failed",
     cancelled: "Cancelled · nothing ran",
+    interrupted: "Stopped · action outcome unknown",
   };
   const titles = {
     pending: "Review this action",
+    approving: "Approving action",
+    denying: "Denying action",
     approved: "Action running",
     running: "Action running",
     denied: "Action denied",
@@ -305,6 +331,7 @@ function updateApproval(status, approvalId, callId, output) {
     completed: "Action completed",
     failed: "Action failed",
     cancelled: "Action cancelled",
+    interrupted: "Action may still have run",
   };
   active.status = status === "approved" ? "running" : status;
   $("approval-panel").dataset.status = active.status;
@@ -324,6 +351,7 @@ function updateApproval(status, approvalId, callId, output) {
 async function resolveApproval(approved) {
   const active = state.approval;
   if (!active || active.status !== "pending") return;
+  active.status = approved ? "approving" : "denying";
   $("approve-action").disabled = true;
   $("deny-action").disabled = true;
   $("approval-state").textContent = approved ? "Approving…" : "Denying…";
@@ -339,9 +367,19 @@ async function resolveApproval(approved) {
       throw new Error(err?.error?.message || `HTTP ${res.status}`);
     }
     const body = await res.json();
-    updateApproval(body.status, active.id, active.callId);
+    if (
+      state.approval?.id === active.id
+      && ["approving", "denying"].includes(state.approval.status)
+    ) {
+      updateApproval(body.status, active.id, active.callId);
+    }
   } catch (error) {
-    updateApproval("failed", active.id, active.callId, error.message);
+    if (
+      state.approval?.id === active.id
+      && ["approving", "denying"].includes(state.approval.status)
+    ) {
+      updateApproval("failed", active.id, active.callId, error.message);
+    }
   }
 }
 
@@ -527,8 +565,15 @@ async function send() {
     state.messages.push(finished(acc, reasoning, thinkingMs, thinkStart, thinkEnd, meta, note));
   } catch (e) {
     if (e.name === "AbortError") {
-      if (state.approval) {
+      if (["pending", "denying"].includes(state.approval?.status)) {
         updateApproval("cancelled", state.approval.id, state.approval.callId);
+      } else if (["approving", "running"].includes(state.approval?.status)) {
+        updateApproval(
+          "interrupted",
+          state.approval.id,
+          state.approval.callId,
+          "The stream stopped after approval; the action may have run. Check its effects before retrying.",
+        );
       }
       if (acc || reasoning) {
         state.messages.push(
@@ -536,8 +581,15 @@ async function send() {
         );
       }
     } else {
-      if (state.approval && ["pending", "running"].includes(state.approval.status)) {
+      if (["pending", "denying"].includes(state.approval?.status)) {
         updateApproval("failed", state.approval.id, state.approval.callId, e.message);
+      } else if (["approving", "running"].includes(state.approval?.status)) {
+        updateApproval(
+          "interrupted",
+          state.approval.id,
+          state.approval.callId,
+          `${e.message} The action was already approved; its outcome is unknown.`,
+        );
       }
       state.messages.push({ role: "error", content: `**Request failed:** ${e.message}` });
     }
@@ -744,6 +796,17 @@ function init() {
   $("stop-btn").addEventListener("click", () => state.controller?.abort());
   $("approve-action").addEventListener("click", () => resolveApproval(true));
   $("deny-action").addEventListener("click", () => resolveApproval(false));
+  $("sidebar-toggle").addEventListener("click", () => setSidebarOpen(true));
+  $("sidebar-close").addEventListener("click", () => setSidebarOpen(false));
+  $("sidebar-backdrop").addEventListener("click", () => setSidebarOpen(false));
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && $("sidebar").classList.contains("is-open")) {
+      setSidebarOpen(false);
+    }
+  });
+  window.addEventListener("resize", () => {
+    if (!isNarrowLayout()) setSidebarOpen(false, false);
+  });
   $("save-api-key").addEventListener("click", () => {
     state.apiKey = $("api-key").value.trim();
     saveSessionValue("ghuumi.api-key", state.apiKey);
@@ -772,6 +835,7 @@ function init() {
     syncControls();
   });
   syncControls();
+  setSidebarOpen(false, false);
 
   $("swap-btn").addEventListener("click", async () => {
     const btn = $("swap-btn");
