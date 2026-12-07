@@ -16,6 +16,7 @@ the separate review workspace; it does not expose catalogue content or keys.
 | Method | Path | Auth | Purpose | Statuses |
 |---|---|---|---|---|
 | `POST` | `/v1/chat/completions` | Yes, when `server.api_key` is set | One chat turn. Body: `ChatCompletionRequest` (`docs\howto\src\ghuumi\server\schemas.md`). Returns a `chat.completion` JSON, or with `"stream": true` an SSE stream of `chat.completion.chunk` frames. | 200, 400, 401, 413, 422, 500, 503 |
+| `POST` | `/v1/approvals/<id>` | Yes, when set | Resolve one prepared, request-bound, client-bound action with `{"approved": true\|false}`. | 200, 401, 403, 422 |
 | `GET` | `/v1/models` | No | `{"object":"list","data":[{"id":<backend.model>,"object":"model","created":<now>,"owned_by":"ghuumi"}]}`; always exactly one model. | 200 |
 | `GET` | `/v1/info` | No | The UI's status panel in one round trip: readiness, registered backends and tools, safe config, metrics, and the effective agent. | 200 |
 | `POST` | `/v1/backend` | Yes, when set | Hot-swap the backend or model without restarting. Body: any of `name`, `model`, `device`, `dtype`, `load_in_4bit`, `adapter_path`, `base_url`, `model_path`. Only the `transformers` backend can attach an `adapter_path`; every other backend refuses one with a 503 (see Failure modes). | 200, 400, 401, 422, 503 |
@@ -24,7 +25,16 @@ the separate review workspace; it does not expose catalogue content or keys.
 
 `app.py`, not this file, serves the UI at `/`, `/static/*`, and FastAPI's `/docs` and `/openapi.json`.
 
-**No changes without a person to approve them.** The API cannot ask anyone before a tool changes a file or runs a program, so `app.py` builds the `ChatAgent` without an approver. It then withholds every tool that changes something or works in the project folder (`agent.workspace`), and logs `not offering <names>: they need approval, and nobody here can give it`. Read-only tools in `agent.enabled_tools`, such as `current_time`, still run. To let the model work on files, use `ghuumi chat --workspace` (`docs\howto\src\ghuumi\cli.md`).
+**No changes without a person to approve them.** Plain OpenAI-compatible
+requests still use the shared agent without an approver, so project and MCP
+tools are withheld. A web/desktop chat opts in with `enable_tools: true`, a
+cryptographically random `X-Ghuumi-Client` tab token, and `stream: true`. The
+route clones the configured tool agent, pauses each side effect in
+`ApprovalBroker`, and sends the immutable action over SSE. Only that tab can
+resolve it. Evals and custom clients that omit the opt-in stay tool-free.
+The request must also carry an exact `Origin` that is in the configured trusted
+origin set and whose host matches `Host`. An attacker cannot make a DNS-rebound
+Origin trusted merely by choosing a matching `Host` header.
 
 ## Why it exists
 
@@ -49,12 +59,14 @@ the separate review workspace; it does not expose catalogue content or keys.
    - After that wait, or if the load failed, it gets a 503.
 4. **Empty `messages`** → 400. This check comes *after* step 3, so during loading even an invalid request waits for the model first.
 5. **Translation.** `body.generation_overrides()` and `body.to_domain()`. The `model` field is ignored: the server answers with whatever is loaded.
-6. **Non-streaming path.** `async with state.semaphore` → `agent.complete()` → `metrics.record()` → `ChatCompletionResponse`. A `GhuumiError` maps to its class's status.
-7. **Streaming path.** The `StreamingResponse` is returned at once, so **HTTP 200 and the headers are committed before any work starts**. `_stream_sse` then:
+6. **Non-streaming path.** `enable_tools` is rejected because no interactive approval
+   channel exists. Otherwise `async with state.semaphore` →
+   `agent.complete()` → metrics → `ChatCompletionResponse`.
+7. **Streaming path.** The `StreamingResponse` is returned at once, so **HTTP 200 and the headers are committed before any work starts**. For a tool-enabled request, `_stream_sse` creates a request-local approver and tool-belt clone; it then:
    1. acquires the semaphore. A queued client sees headers but no frames.
    2. sends the role frame.
    3. iterates `agent.stream()`, where the context-budget check runs.
-   4. emits the reasoning and content frames, then the final frame, and records metrics.
+   4. emits reasoning/content plus `ghuumi` approval/tool events, then the final frame.
    5. sends `[DONE]`.
 
    From step 7 on, every failure becomes an **error frame inside a 200 response**.
@@ -69,10 +81,43 @@ data: {...,"delta":{},"finish_reason":"stop"|"length"|...,"ghuumi":{stats}}
 data: [DONE]
 ```
 
+### Approval protocol
+
+1. The browser creates a random 32-byte `X-Ghuumi-Client` value in page memory.
+   A reload gets a new identity and abandons any old stream. A tool-enabled
+   body must set `"stream": true` and `"enable_tools": true`, and the request
+   must carry its trusted exact `Origin`.
+2. `Tool.prepare()` validates the call and returns an immutable `Action`.
+3. `ApprovalBroker` stores a random ID with the prepared request, request ID,
+   client token and expiry, then emits:
+
+   ```json
+   {"ghuumi":{"event":"approval_required","approval":{"id":"…","request_id":"…","call_id":"…","tool":"write_file","arguments":{},"summary":"…","expires_at":0}}}
+   ```
+
+4. The exact same tab posts only `{"approved": true|false}` to
+   `/v1/approvals/<id>`. It cannot alter the prepared action.
+5. Resolution removes the record before releasing the future. Another tab,
+   replay, wrong Origin, missing/wrong API key and expiry all fail; the action
+   is never prepared again for that ID.
+6. Disconnect, stream cancellation and server shutdown resolve pending actions
+   as false. Approved actions share `AppState.action_lock`, so one workspace or
+   browser cannot be mutated concurrently by multiple requests. If a client
+   cancels after approval, the lock stays held while the command/MCP worker
+   confirms cleanup; only pending, unapproved actions are recorded as not run.
+
+The `Origin` header must be present, trusted, and match the request Host,
+including the scheme in the origin allowlist. Tool access on a non-loopback
+server requires a non-empty `server.api_key`; a named host also requires
+explicit `server.tool_origins`.
+
 - Frames carry the backend's chunks in order; the route never reorders them. Reasoning precedes content because models think first.
 - A chunk with both fields becomes one frame with both keys.
 - Empty chunks are not forwarded.
-- **Tool traffic is not forwarded either.** When read-only tools are enabled, the agent runs their calls between rounds, and only the text reaches the client: the chunks that carry calls and results have neither field. `finish_reason` is `tool_calls` only when `agent.max_tool_iterations` stopped the loop.
+- **Tool traffic has an explicit UI channel.** The route forwards
+  `approval_required`, `approval_status`, `tool_calls`, and `tool_result` in
+  the top-level `ghuumi` object. Tool outputs remain untrusted: the UI displays
+  them with `textContent`, never HTML.
 - **On an error**, the remaining frames are replaced by `data: {"error":{"message","type","hint"}}`, then `data: [DONE]`. The `hint` key is present only for `GhuumiError`s. Errors count in `metrics.errors`.
 - **On a client disconnect**, generation stops at the next chunk boundary.
   - Observed under uvicorn: no further frames, no `streamed:` log line, nothing added to `/metrics`.

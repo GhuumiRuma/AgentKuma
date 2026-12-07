@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from threading import BoundedSemaphore
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,7 +14,12 @@ from typer.testing import CliRunner
 
 from ghuumi.academic.catalog import Catalog
 from ghuumi.academic.models import Evidence, Relationship, Review, Source
-from ghuumi.academic.monitor import UpdateMonitor, check_batch, check_updates
+from ghuumi.academic.monitor import (
+    PUBLIC_CHECK_ERROR,
+    UpdateMonitor,
+    check_batch,
+    check_updates,
+)
 from ghuumi.academic.reliability import (
     ClaimCreate,
     ClaimEvidence,
@@ -288,13 +294,25 @@ def test_editorial_update_types(catalog, kind, expected):
     assert catalog.notices()[0].kind == expected
 
 
-def test_monitor_errors_are_not_clean_scans(catalog):
+def test_monitor_errors_are_not_clean_scans(catalog, caplog):
     source = add_source(catalog)
     for payload in ({}, editorial_payload(target="10.9999/another")):
         with pytest.raises((FetchError, RequestError)):
             check_updates(catalog, source.id, EditorialWeb(payload))
-        assert catalog.check_status(source.id)["error"]
+        assert catalog.check_status(source.id)["error"] == PUBLIC_CHECK_ERROR
         assert not catalog.notices()
+    marker = "crossref-private-provider-diagnostic"
+
+    class FailingWeb(PublicWeb):
+        def json(self, url, *, headers=None):
+            raise FetchError(marker)
+
+    with pytest.raises(FetchError, match=marker):
+        check_updates(catalog, source.id, FailingWeb())
+    stored = catalog.check_status(source.id)
+    assert stored["error"] == PUBLIC_CHECK_ERROR
+    assert marker not in json.dumps(stored)
+    assert marker in caplog.text
     no_results = {"status": "ok", "message": {"total-results": 0, "items": []}}
     result = check_updates(catalog, source.id, EditorialWeb(no_results))
     assert "does not prove" in result["warning"]
@@ -390,16 +408,71 @@ def test_no_pagination_limit_hides_pending_notices(catalog):
         catalog.require_current_review(source.id)
 
 
-def test_due_batch_prefers_unchecked_sources_and_reports_failures(catalog, monkeypatch):
+def test_due_batch_prefers_unchecked_sources_and_reports_failures(
+    catalog, monkeypatch, caplog
+):
     from ghuumi.academic import monitor
 
     first = add_source(catalog)
     second = add_source(catalog, "second", "10.1234/second")
     catalog.record_check(first.id)
     assert catalog.due_sources(1)[0].id == second.id
-    monkeypatch.setattr(monitor, "check_updates", lambda *args: (_ for _ in ()).throw(FetchError("offline")))
+    marker = "crossref-private-batch-diagnostic"
+    monkeypatch.setattr(
+        monitor,
+        "check_updates",
+        lambda *args: (_ for _ in ()).throw(FetchError(marker)),
+    )
     result = check_batch(catalog, 2)
     assert not result["results"] and len(result["errors"]) == 2
+    assert {item["error"] for item in result["errors"]} == {PUBLIC_CHECK_ERROR}
+    assert marker not in json.dumps(result)
+    assert marker in caplog.text
+
+
+def test_monitor_api_and_persisted_status_hide_exception_details(
+    tmp_path, echo_config, monkeypatch
+):
+    from ghuumi.academic import monitor
+
+    echo_config.academic = AcademicConfig(
+        enabled=True, database=str(tmp_path / "monitor-errors.sqlite")
+    )
+    application = create_app(echo_config)
+    db = application.state.academic
+    source = add_source(db)
+    marker = "crossref-private-api-diagnostic"
+
+    class FailingWeb(PublicWeb):
+        def json(self, url, *, headers=None):
+            raise FetchError(marker)
+
+    with pytest.raises(FetchError, match=marker):
+        monitor.check_updates(db, source.id, FailingWeb())
+    assert db.check_status(source.id)["error"] == PUBLIC_CHECK_ERROR
+
+    def fail_check(*args, **kwargs):
+        raise FetchError(marker)
+
+    monkeypatch.setattr(monitor, "check_updates", fail_check)
+    with TestClient(application) as client:
+        source_response = client.get(f"/v1/academic/sources/{source.id}")
+        assert source_response.status_code == 200
+        assert source_response.json()["update_check"]["error"] == PUBLIC_CHECK_ERROR
+        assert marker not in source_response.text
+
+        response = client.post("/v1/academic/monitor?limit=5")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["errors"] and {
+            item["error"] for item in body["errors"]
+        } == {PUBLIC_CHECK_ERROR}
+        assert marker not in response.text
+
+        client.app.state.academic_monitor = SimpleNamespace(last_result=body)
+        status = client.get("/v1/academic/monitor/status")
+        assert status.status_code == 200
+        assert marker not in status.text
 
 
 @pytest.mark.asyncio

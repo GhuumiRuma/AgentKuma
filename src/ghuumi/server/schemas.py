@@ -54,6 +54,9 @@ class ChatCompletionRequest(BaseModel):
     model: str | None = None
     messages: list[ChatMessageIn]
     stream: bool = False
+    # Ghuumi-only. The normal OpenAI-compatible path stays tool-free unless the
+    # same-origin web client explicitly opts in and can prove its client identity.
+    enable_tools: bool = False
 
     max_tokens: int | None = Field(default=None, ge=1)
     max_completion_tokens: int | None = Field(default=None, ge=1)  # newer OpenAI alias
@@ -219,6 +222,10 @@ class HealthResponse(BaseModel):
     model: str
     loaded: bool
     detail: str | None = None
+
+
+class ApprovalDecision(BaseModel):
+    approved: bool
 
 
 class ErrorBody(BaseModel):

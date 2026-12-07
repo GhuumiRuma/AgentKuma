@@ -1,6 +1,9 @@
 # `ui\app.js`
 
-> The whole browser client in one 604-line classic script. It keeps the conversation in `localStorage`, reads the SSE stream by hand with thoughts kept apart from the answer, and drives the Think pill and sampling controls. It also shows per-reply stats, polls server status and hot-swaps the backend. No framework, no build, no dependencies.
+> The whole browser client in one classic script. It keeps the conversation in
+> `localStorage`, reads SSE by hand, drives model controls, and renders the
+> request-scoped approval flow used by web and desktop. No framework, no build,
+> no dependencies.
 
 **Read this when:**
 - you change what the UI sends (a new control, a different default) or how it reads the stream;
@@ -20,6 +23,10 @@
 - copies the stats object `ghuumi` from the final frame into the **Last response** panel and the reply's footer line;
 - polls `GET /v1/info` every 4 s for status, model facts and the profile's sampling defaults;
 - hot-swaps the backend through `POST /v1/backend`.
+- when the **Agent tools** checkbox is on, sends `enable_tools: true` and a
+  cryptographically random in-memory page token; renders a pending action from its exact
+  server summary and resolves it through `POST /v1/approvals/<id>`;
+- sends a session-only bearer key when the server requires one.
 
 It only ever talks to its own origin, through absolute paths (`/v1/…`).
 
@@ -60,9 +67,12 @@ The v0.2 decisions, and the problem each one solves:
   sliders)          ▼
                  state { messages, think, thinkTouched, controlsReady, info, streaming, controller }
                     │
- send() ──► POST /v1/chat/completions  {messages: answers only, stream: true, ...requestSettings()}
+ send() ──► POST /v1/chat/completions  {messages, stream, enable_tools, ...requestSettings()}
+                    │                  X-Ghuumi-Client: random per-tab token
                     │
-   SSE:  role frame ─► reasoning_content … ─► content … ─► finish frame {ghuumi: stats} ─► [DONE]
+   SSE: role ─► approval_required ─► approval_status/tool_result ─► content ─► finish
+                │                        │
+                └─ POST one-use approval ┘
             (ignored)   .thinking-body        .answer        updateStats() + meta line
                     │
  finally ─► state.messages.push(finished(…)) ─► persist() ─► renderAll()
@@ -117,7 +127,10 @@ Hold five ideas:
 1. **Guard (212).** Return if the trimmed input is empty or a stream is running. Otherwise clear the input, push the user message, `renderAll()`, `persist()`.
 2. **Payload (222–229).** The trimmed `#system-prompt`, if any, goes first as a `system` message; the server merges it with its own prompt. Then comes every user and assistant message with non-empty `content`, as `{role, content}`. Error rows, notes, thoughts and empty replies are never sent.
 3. **Live bubble (236–249).** `<details class="thinking live hidden" open>` followed by `<div class="answer">` holding a blinking cursor. It is appended to `#messages` and scrolled into view.
-4. **Request (292–297).** `fetch` with a `signal` from a fresh `AbortController`. The only header is `Content-Type: application/json`. The body is `{messages, stream: true, ...requestSettings()}`.
+4. **Request.** `fetch` uses a fresh `AbortController`, JSON content type, an
+   `Authorization` bearer header when configured, and the same random
+   `X-Ghuumi-Client` token for the turn and its approval POSTs. The body adds
+   `enable_tools` from the tool checkbox.
 5. **HTTP errors (299–302).** Throw the body's `error.message`, or `HTTP <status>` when there is none.
 6. **Read loop (308–356).**
    - `TextDecoder.decode(value, {stream: true})` keeps a multi-byte character that is split across network chunks intact.
@@ -131,6 +144,9 @@ Hold five ideas:
 
 | Frame content | Effect in `send()` |
 |---|---|
+| `ghuumi.event = "approval_required"` | show the exact summary as text; the safe Deny button gets focus |
+| `ghuumi.event = "approval_status"` | pending → running/denied/expired |
+| `ghuumi.event = "tool_result"` | completed/failed/denied with `textContent` output |
 | `{"error": {message, type, hint}}` (in-band, after headers were sent) | throw → error row; `hint` is dropped |
 | `choices[0].delta.role` only (first frame) | nothing |
 | `choices[0].delta.reasoning_content` | The first one starts the client thinking clock. Text is appended to `reasoning`. |
@@ -226,7 +242,18 @@ What the numbers mean (`_stream_sse`, `src\ghuumi\server\routes_chat.py:113-210`
 | Server outcome | What the user sees |
 |---|---|
 | 400 `RequestError` (e.g. empty `messages`) | error row `**Request failed:** <message>` |
-| 401 `AuthError` (only when `server.api_key` is set; this file sends no key) | `Request failed: Invalid or missing API key.` |
+| 401 `AuthError` | reveal the API-access panel; the key stays only in page memory and is sent as a bearer token |
+
+Approval HTTP acknowledgements are conditional updates. They change the card
+only while it is still `pending`; an SSE `completed` or `failed` result that
+arrives first remains authoritative. Stop while `running` shows **outcome
+unknown** instead of claiming that an approved action did not run; only a
+still-pending action is labelled cancelled.
+
+At widths below 861 px, `setSidebarOpen()` makes the same sidebar a keyboard
+reachable drawer. It focuses **Close controls**, marks the main conversation
+inert while open, closes on Escape/backdrop, and restores focus to **Controls**.
+Authentication failures open this drawer before focusing the API-key field.
 | 503 `BackendError` from `ensure_ready()` | `Backend failed to load: …`, or `Backend is still loading.` after waiting 600 s |
 | 422 FastAPI validation (a value out of range) | `Request failed: HTTP 422`. The body has `detail`, not `error.message`. |
 | In-band `error` frame after streaming began (e.g. `ContextLengthExceededError` under `agent.memory_policy: none`, an upstream failure) | its message as an error row; the partial reply is discarded |
@@ -380,18 +407,16 @@ Every rule sees escaped text: match `&gt;`, `&lt;`, `&amp;`, `&quot;`, `&#39;`, 
 
 ### Send an API key
 
-With `server.api_key` set, chat and swap require `Authorization: Bearer <api_key>`. The UI files and `/v1/info` stay public. Never hard-code the key in this file: anyone who can load the page can read it. Keep it in tab-scoped storage instead:
+With `server.api_key` set, chat and swap require `Authorization: Bearer <api_key>`. The UI files and `/v1/info` stay public. Never hard-code the key in this file or persist it to browser storage: anyone with script access can read those values. The UI asks for the key, clears the password field, and keeps the value only in `state.apiKey` until the page reloads or closes:
 
 ```js
-function authHeaders() {
-  const key = sessionStorage.getItem("ghuumi.apiKey");
-  return key ? { Authorization: "Bearer " + key } : {};
+function requestHeaders(includeContentType = false) {
+  const headers = { "X-Ghuumi-Client": state.clientId };
+  if (includeContentType) headers["Content-Type"] = "application/json";
+  if (state.apiKey) headers.Authorization = `Bearer ${state.apiKey}`;
+  return headers;
 }
-// In send() and in the swap handler:
-//   headers: { "Content-Type": "application/json", ...authHeaders() },
 ```
-
-Set it once per tab from the DevTools console: `sessionStorage.setItem("ghuumi.apiKey", "<api_key>")`.
 
 ### Remember the Think choice across reloads
 

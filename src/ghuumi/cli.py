@@ -99,6 +99,58 @@ def _load(config: str | None, *, gaming: bool = False, **flags: Any):
     return apply_promoted(cfg)
 
 
+def _configure_agent_access(
+    cfg: Any,
+    *,
+    workspace: str | None,
+    mcp_file: list[str],
+    shells: list[str],
+    require_workspace: bool,
+) -> None:
+    """Apply the same opt-in tool controls to chat, serve and app."""
+    if mcp_file:
+        if require_workspace and not workspace and not cfg.agent.workspace.root:
+            raise typer.BadParameter(
+                "--mcp-file needs an explicitly configured project folder for this interface; "
+                "add --workspace DIR."
+            )
+        from ghuumi.agent.mcp import load_mcp_file
+
+        for path in mcp_file:
+            cfg.agent.mcp_servers.extend(load_mcp_file(path))
+    if shells and not workspace and not cfg.agent.workspace.root:
+        raise typer.BadParameter("--shell needs an explicitly configured --workspace DIR.")
+    if workspace:
+        from ghuumi.agent.tools import WORKSPACE_TOOLS
+
+        cfg.agent.workspace.root = workspace
+        cfg.agent.enabled_tools = list(dict.fromkeys([*cfg.agent.enabled_tools, *WORKSPACE_TOOLS]))
+    if shells:
+        from ghuumi.core.config import WorkspaceConfig
+
+        combined = list(dict.fromkeys([*cfg.agent.workspace.allowed_shells, *shells]))
+        try:
+            cfg.agent.workspace = WorkspaceConfig(
+                **{**cfg.agent.workspace.model_dump(), "allowed_shells": combined}
+            )
+        except ValueError as exc:
+            raise typer.BadParameter(f"invalid --shell: {exc}") from exc
+        cfg.agent.enabled_tools = list(dict.fromkeys([*cfg.agent.enabled_tools, "run_shell"]))
+
+
+def _shortcut_access_args(
+    workspace: str | None, mcp_file: list[str], shells: list[str]
+) -> list[str]:
+    args: list[str] = []
+    if workspace:
+        args.extend(["--workspace", str(Path(workspace).resolve())])
+    for path in mcp_file:
+        args.extend(["--mcp-file", str(Path(path).resolve())])
+    for shell in shells:
+        args.extend(["--shell", shell])
+    return args
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -114,10 +166,26 @@ def serve(
     port: int = typer.Option(None, "--port", "-p"),
     log_level: str = typer.Option(None, "--log-level"),
     gaming: bool = typer.Option(False, "--gaming", help="Use the profile's gaming settings, leaving room for a game."),
+    workspace: str = typer.Option(
+        None, "--workspace", "-w", help="Project folder to expose behind the web approval flow."
+    ),
+    mcp_file: list[str] = typer.Option(
+        None, "--mcp-file",
+        help="MCP server JSON file; repeatable. Calls use the web approval flow.",
+    ),
+    shell: list[str] = typer.Option(
+        None, "--shell",
+        help="Opt in to a shell for run_shell: powershell, pwsh or cmd; repeatable.",
+    ),
 ) -> None:
     """Start the HTTP API and the web UI."""
-    cfg = _load(config, gaming=gaming, backend=backend, model=model, device=device, adapter=adapter,
-                context=context, host=host, port=port, log_level=log_level)
+    cfg = _load(
+        config, gaming=gaming, backend=backend, model=model, device=device, adapter=adapter,
+        context=context, host=host, port=port, log_level=log_level,
+    )
+    _configure_agent_access(
+        cfg, workspace=workspace, mcp_file=mcp_file, shells=shell, require_workspace=True
+    )
 
     console.print(
         Panel.fit(
@@ -143,6 +211,17 @@ def desktop_app(
     config: str = typer.Option(None, "--config", "-c", help="YAML file or profile name."),
     gaming: bool = typer.Option(False, "--gaming", help="Use the profile's gaming settings, leaving room for a game started afterwards."),
     install: bool = typer.Option(False, "--install", help="Put Ghuumi shortcuts on the desktop and in the Start menu (Windows)."),
+    workspace: str = typer.Option(
+        None, "--workspace", "-w", help="Project folder to expose behind the app approval flow."
+    ),
+    mcp_file: list[str] = typer.Option(
+        None, "--mcp-file",
+        help="MCP server JSON file; repeatable. Calls use the app approval flow.",
+    ),
+    shell: list[str] = typer.Option(
+        None, "--shell",
+        help="Opt in to a shell for run_shell: powershell, pwsh or cmd; repeatable.",
+    ),
 ) -> None:
     """Open Ghuumi in its own window; closing it stops the server it started."""
     from ghuumi import desktop
@@ -151,10 +230,17 @@ def desktop_app(
     log = desktop.log_if_windowless()
     try:
         cfg = _load(config)
+        _configure_agent_access(
+            cfg, workspace=workspace, mcp_file=mcp_file, shells=shell, require_workspace=True
+        )
         if install:
             if not config:
                 raise ConfigError("Name the profile the shortcuts start.", hint="ghuumi app -c qwen36 --install")
-            for path in desktop.install_shortcuts(desktop.profile_argument(config), gaming=bool(cfg.gaming.backend)):
+            for path in desktop.install_shortcuts(
+                desktop.profile_argument(config),
+                gaming=bool(cfg.gaming.backend),
+                extra_args=_shortcut_access_args(workspace, mcp_file, shell),
+            ):
                 console.print(f"[green]shortcut:[/] {escape(path)}")
             return
         free = desktop.free_graphics_gb() if cfg.gaming.below_free_gb and not gaming else None
@@ -194,6 +280,11 @@ def chat(
         help="JSON file of MCP servers ({\"mcpServers\": {...}}); repeatable. Their tools join the "
         "agent's, and every call asks you first unless the server lists it in autoApprove.",
     ),
+    shell: list[str] = typer.Option(
+        None, "--shell",
+        help="Opt in to a shell for run_shell: powershell, pwsh or cmd; repeatable. "
+        "Requires --workspace.",
+    ),
     dev: bool = typer.Option(
         False, "--dev",
         help="Developer mode: the project folder is Ghuumi's own source, so the agent can change "
@@ -208,16 +299,9 @@ def chat(
         if workspace:
             raise typer.BadParameter("--dev and --workspace both set the project folder; use one.")
         workspace = _enter_developer_mode(cfg)
-    if mcp_file:
-        from ghuumi.agent.mcp import load_mcp_file
-
-        for path in mcp_file:
-            cfg.agent.mcp_servers.extend(load_mcp_file(path))
-    if workspace:
-        from ghuumi.agent.tools import WORKSPACE_TOOLS
-
-        cfg.agent.workspace.root = workspace
-        cfg.agent.enabled_tools = list(dict.fromkeys([*cfg.agent.enabled_tools, *WORKSPACE_TOOLS]))
+    _configure_agent_access(
+        cfg, workspace=workspace, mcp_file=mcp_file, shells=shell, require_workspace=False
+    )
     # Sent with every message, as the UI sends its settings, so a flag beats both
     # of the profile's presets: `generation` and, while thinking, `thinking_mode`.
     overrides = {"temperature": temperature, "max_tokens": max_tokens,
@@ -479,6 +563,7 @@ async def _chat_loop(cfg: Any, single_prompt: str | None, overrides: dict[str, A
                 continue
             await ask(question)
     finally:
+        agent.tools.close()
         await backend.aclose()
 
 

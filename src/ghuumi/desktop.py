@@ -16,6 +16,11 @@ in the Start menu that do all of this with a double-click, no terminal:
   room for a game started *after* Ghuumi. More of the model then runs from
   system memory, so it answers more slowly.
 
+``ghuumi app --workspace DIR`` serves the same approval UI as ``ghuumi serve``.
+Desktop-only tool access is not implemented: this window is the same-origin
+browser client, so commands, files and MCP browser actions have one permission
+path and one server-side approval broker.
+
 The shortcuts run ``pythonw -m ghuumi app``, which opens no console: output goes
 to ``runs/logs/ghuumi-app.log``, and an error also shows a message box.
 """
@@ -329,7 +334,9 @@ def profile_argument(config: str) -> str:
     return f'"{text}"' if " " in text else text
 
 
-def install_shortcuts(profile: str, *, gaming: bool) -> list[str]:
+def install_shortcuts(
+    profile: str, *, gaming: bool, extra_args: list[str] | None = None
+) -> list[str]:
     """Write the icon and the shortcuts; returns the shortcuts' paths."""
     if sys.platform != "win32":
         raise ConfigError(
@@ -341,6 +348,8 @@ def install_shortcuts(profile: str, *, gaming: bool) -> list[str]:
     python = Path(sys.executable)
     target = python.with_name("pythonw.exe") if python.with_name("pythonw.exe").is_file() else python
     arguments = f"-m ghuumi app -c {profile}"
+    if extra_args:
+        arguments += " " + subprocess.list2cmdline(extra_args)
     shortcuts = [("Ghuumi", arguments, "Ghuumi, your local AI, in its own window.")]
     if gaming:
         shortcuts.append((

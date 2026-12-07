@@ -8,7 +8,7 @@
 
 ## What it does
 
-This file defines one base exception, `GhuumiError`, and eight subclasses. Each carries three things:
+This file defines one base exception, `GhuumiError`, and its deliberate subclasses. Each carries three things:
 
 - `message`: what happened.
 - `hint`: what to do next. It is optional.
@@ -21,7 +21,9 @@ There are two consumers:
 - **The CLI.** `ghuumi.cli.main()` catches every `GhuumiError`. It prints `error: <message>`, plus `hint: <hint>` when there is one, and exits with code 1.
 - **The server.** One FastAPI exception handler in `src\ghuumi\server\app.py` turns any `GhuumiError` into a JSON error body with the class's `http_status`.
 
-v0.2 adds `RequestError` (400) and `AuthError` (401). Before them, both failures surfaced as the base class's 500.
+The request path distinguishes invalid requests (`RequestError`, 400), bad
+credentials (`AuthError`, 401), and a caller/token/origin that cannot use a
+particular action (`ForbiddenError`, 403).
 
 ## Why it exists
 
@@ -61,6 +63,7 @@ The chosen statuses matter to clients:
 | `RegistryError` | `RegistryError(message: str, *, hint: str \| None = None)` | Unknown or duplicate registered component; `http_status = 400`. |
 | `RequestError` | `RequestError(message: str, *, hint: str \| None = None)` | Well-formed API request that asks for something invalid; `http_status = 400`. |
 | `AuthError` | `AuthError(message: str, *, hint: str \| None = None)` | Missing or wrong API key; `http_status = 401`. |
+| `ForbiddenError` | `ForbiddenError(message: str, *, hint: str \| None = None)` | The caller is not allowed to resolve this action: a foreign, stale, expired or cross-origin approval; `http_status = 403`. |
 | `BackendError` | `BackendError(message: str, *, hint: str \| None = None)` | Backend failed to load or to generate; `http_status = 503`. |
 | `DependencyMissingError` | `DependencyMissingError(package: str, *, extra: str \| None = None)` | Optional dependency missing; subclass of `BackendError`; `http_status = 501`. Message `Optional dependency '<package>' is not installed.`; hint `Install it with: <install_command(extra)>`, or `Install it with: pip install <package>` without `extra`. Sets `.package`. |
 | `install_command` | `install_command(extra: str, *, windows: bool = os.name == "nt") -> str` | The install instruction for an optional extra (table below). The `windows` default is evaluated once, at import; tests pass it explicitly. |
@@ -101,6 +104,7 @@ The last column below lists what actually reaches an HTTP client in v0.2.
 | `RequestError` | 400 | `POST /v1/chat/completions` with an empty `messages` list. `POST /v1/backend` with no allowed field (the hint lists the allowed fields). |
 | `ConfigError`, `RegistryError` | 400 | No route raises them during a request. If they occur while the backend loads, they reach clients as the 503 below. |
 | `AuthError` | 401 | `require_auth` on `POST /v1/chat/completions` and `POST /v1/backend` when `server.api_key` is set. |
+| `ForbiddenError` | 403 | Cross-origin tool requests, another tab's approval token, a replay, or an expired approval. |
 | `ContextLengthExceededError` | 413 | `agent.memory_policy: none` and a conversation over the budget, in non-streaming requests. |
 | FastAPI `RequestValidationError` | 422 | The body violates the request schema: a bad `role`, an out-of-range `temperature`, a negative `thinking_budget`, a missing `messages`, or invalid JSON. Not a Ghuumi error, so the body is FastAPI's `{"detail": [...]}`, and it is not counted in `metrics.errors`. |
 | `ToolError` | 500 | Not raised over HTTP: `Tool.safe_run` turns tool failures into text for the model. |

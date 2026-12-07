@@ -110,6 +110,41 @@ def test_shortcut_paths_with_quotes_and_spaces_survive(tmp_path) -> None:
     assert desktop.profile_argument("my profiles/qwen36.yaml").startswith('"')  # absolute, quoted for spaces
 
 
+def test_shortcut_installation_preserves_tool_access_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, list[str]] = {}
+    monkeypatch.setattr(desktop, "ICON", tmp_path / "ghuumi.ico")
+
+    class Done:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def run(command, **kwargs):
+        captured["command"] = command
+        return Done()
+
+    monkeypatch.setattr(desktop.subprocess, "run", run)
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    desktop.install_shortcuts(
+        "qwen36",
+        gaming=False,
+        extra_args=[
+            "--workspace",
+            r"C:\My Project",
+            "--mcp-file",
+            r"C:\Config\playwright.json",
+            "--shell",
+            "powershell",
+        ],
+    )
+    script = captured["command"][-1]
+    assert "--workspace \"C:\\My Project\"" in script
+    assert "--mcp-file C:\\Config\\playwright.json" in script
+    assert "--shell powershell" in script
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell's own parser, Windows only")
 def test_the_shortcut_script_parses_in_powershell(tmp_path) -> None:
     script = desktop.shortcut_script([("Ghuumi", "app", "x")], r"C:\it's\pythonw.exe", tmp_path, tmp_path)

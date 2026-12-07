@@ -23,6 +23,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -180,12 +181,41 @@ def program_name(raw: str) -> str:
     return name
 
 
+def canonical_http_origin(raw: str) -> str:
+    """Normalize a complete HTTP(S) origin, rejecting paths and credentials."""
+    try:
+        parsed = urlsplit(raw.strip())
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{raw!r} is not a valid HTTP origin") from exc
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or parsed.hostname in {"*", "0.0.0.0", "::"}
+    ):
+        raise ValueError(
+            f"{raw!r} is not a complete HTTP(S) origin without path, query or credentials"
+        )
+    host = parsed.hostname.lower()
+    shown_host = f"[{host}]" if ":" in host else host
+    scheme = parsed.scheme.lower()
+    default_port = 80 if scheme == "http" else 443
+    shown_port = f":{port}" if port and port != default_port else ""
+    return f"{scheme}://{shown_host}{shown_port}"
+
+
 class WorkspaceConfig(_Base):
     """The project folder the agent may work in, and what it may run there.
 
-    Only `ghuumi chat --workspace DIR` uses it: the terminal is the one interface
-    that asks you before each change and each command. See
-    src/ghuumi/agent/workspace.py and src/ghuumi/agent/commands.py.
+    A configured root is required before an interface can offer project-folder
+    tools. Every changing action still needs an approver: the terminal prompt or
+    the server's request-scoped approval flow. See src/ghuumi/agent/workspace.py
+    and src/ghuumi/agent/commands.py.
     """
 
     # The folder. None = no workspace, so the file and command tools are off.
@@ -195,6 +225,10 @@ class WorkspaceConfig(_Base):
     allowed_commands: list[str] = Field(
         default_factory=lambda: ["python", "node", "npm", "npx", "dotnet"]
     )
+    # Shells are separate from run_command. They are offered only when named
+    # explicitly, so an existing config cannot become a shell allowlist by
+    # accident.
+    allowed_shells: list[str] = Field(default_factory=list)
     command_timeout_s: int = Field(default=300, ge=1, le=3600)
     # Caps on what one tool call can pour into the context window.
     max_output_chars: int = Field(default=16_000, ge=1_000, le=200_000)
@@ -214,13 +248,25 @@ class WorkspaceConfig(_Base):
             names.append(name)
         return list(dict.fromkeys(names))
 
+    @field_validator("allowed_shells")
+    @classmethod
+    def _known_shells(cls, value: list[str]) -> list[str]:
+        names: list[str] = []
+        for raw in value:
+            name = program_name(raw)
+            if name not in {"powershell", "pwsh", "cmd"}:
+                raise ValueError(f"{raw!r} is not a supported shell (powershell, pwsh, cmd)")
+            names.append(name)
+        return list(dict.fromkeys(names))
+
 
 class McpServerConfig(_Base):
     """One MCP (Model Context Protocol) server whose tools the agent may call.
 
     Give either ``command`` (a local server started over stdio) or ``url`` (a
-    remote streamable-HTTP server). Every call to its tools asks you first,
-    except tools listed in ``auto_approve``. See src/ghuumi/agent/mcp.py.
+    remote streamable-HTTP server). Every call asks by default; ``auto_approve``
+    is an explicit terminal opt-out unless ``force_approval`` is true. Web and
+    desktop force every MCP call. See src/ghuumi/agent/mcp.py.
     """
 
     name: str = Field(pattern=r"^[A-Za-z0-9_-]{1,24}$")
@@ -233,6 +279,9 @@ class McpServerConfig(_Base):
     include: list[str] = Field(default_factory=list)
     # Server tools that run without asking. Only for tools that cannot change anything.
     auto_approve: list[str] = Field(default_factory=list)
+    # Override auto_approve for an entire server, for example a browser server
+    # whose seemingly read-only actions still interact with live user state.
+    force_approval: bool = False
     timeout_s: int = Field(default=60, ge=1, le=3600)
 
     @model_validator(mode="after")
@@ -255,13 +304,13 @@ class AgentConfig(_Base):
     # policy decides what to drop or compress.
     max_history_tokens: int = 6144
     memory_policy: str = "sliding_window"  # sliding_window | drop_oldest | none
-    # Tools the model may call; empty means "pure chat". `ghuumi chat --workspace`
-    # adds the project-folder tools. See src/ghuumi/agent/tools.py.
+    # Tools the model may call; empty means "pure chat". chat/serve/app
+    # --workspace adds the project-folder tools. See src/ghuumi/agent/tools.py.
     enabled_tools: list[str] = Field(default_factory=list)
     # Rounds of tool calls per message; then the agent stops and asks to continue.
     max_tool_iterations: int = Field(default=10, ge=1, le=100)
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
-    # MCP servers to connect to at start-up; `ghuumi chat --mcp-file` adds more.
+    # MCP servers to connect to at start-up; chat/serve/app --mcp-file adds more.
     mcp_servers: list[McpServerConfig] = Field(default_factory=list)
     # Set by `ghuumi chat --dev`: the workspace is Ghuumi's own source tree.
     developer_mode: bool = False
@@ -283,8 +332,24 @@ class ServerConfig(_Base):
     # Guards against one huge request starving every other caller.
     max_concurrent_requests: int = 8
     request_timeout_s: float = 600.0
+    approval_timeout_s: float = Field(default=120.0, ge=1.0, le=3600.0)
+    # Exact origins allowed to start and resolve tool actions. Empty keeps the
+    # conservative loopback-only defaults derived by AppState.
+    tool_origins: list[str] = Field(default_factory=list)
     serve_ui: bool = True
     api_key: str | None = None  # when set, requests must send a matching bearer token
+
+    @field_validator("api_key")
+    @classmethod
+    def _usable_api_key(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or value != value.strip()):
+            raise ValueError("api_key must be a non-empty key without leading/trailing spaces")
+        return value
+
+    @field_validator("tool_origins")
+    @classmethod
+    def _canonical_tool_origins(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(canonical_http_origin(origin) for origin in value))
 
 
 class TelemetryConfig(_Base):
@@ -459,11 +524,11 @@ def env_overrides(environ: dict[str, str] | None = None) -> dict[str, Any]:
     ``GHUUMI_BACKEND__MODEL=Qwen/Qwen2.5-1.5B-Instruct``
         -> ``{"backend": {"model": "Qwen/Qwen2.5-1.5B-Instruct"}}``
     """
-    environ = os.environ if environ is None else environ
+    source = os.environ if environ is None else environ
     known_sections = set(GhuumiConfig.model_fields)
     out: dict[str, Any] = {}
 
-    for key, raw in environ.items():
+    for key, raw in source.items():
         if not key.startswith(ENV_PREFIX):
             continue
         path = key[len(ENV_PREFIX) :].lower().split(ENV_NESTED_DELIMITER)

@@ -32,6 +32,14 @@ const MAX_TOKEN_STEPS = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 // the thinking budget is spent.
 const BUDGET_STEPS = [256, 512, 1024, 2048, 4096, 8192, 16384, 24576, null];
 
+function newClientId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+// Reloading abandons pending streams, so every page gets a fresh identity.
+const clientId = newClientId();
+
 const state = {
   messages: JSON.parse(localStorage.getItem("ghuumi.messages") || "[]"),
   streaming: false,
@@ -40,7 +48,52 @@ const state = {
   think: false,          // the Think toggle; starts at the server profile's default
   thinkTouched: false,   // once the user clicks it, the server default stops applying
   controlsReady: false,
+  clientId,
+  apiKey: "",
+  approval: null,
 };
+
+function requestHeaders(includeContentType = false) {
+  const headers = { "X-Ghuumi-Client": state.clientId };
+  if (includeContentType) headers["Content-Type"] = "application/json";
+  if (state.apiKey) headers.Authorization = `Bearer ${state.apiKey}`;
+  return headers;
+}
+
+function isNarrowLayout() {
+  return window.matchMedia("(max-width: 860px)").matches;
+}
+
+function setSidebarOpen(open, focus = true) {
+  const show = open && isNarrowLayout();
+  $("sidebar").classList.toggle("is-open", show);
+  $("sidebar-backdrop").classList.toggle("is-open", show);
+  $("sidebar-toggle").setAttribute("aria-expanded", String(show));
+  $("main").inert = show;
+  $("sidebar").inert = isNarrowLayout() && !show;
+  document.body.classList.toggle("sidebar-open", show);
+  if (!focus) return;
+  if (show) {
+    $("sidebar-close").focus();
+  } else if (isNarrowLayout()) {
+    $("sidebar-toggle").focus();
+  }
+}
+
+function showAuthPrompt(message) {
+  $("auth-panel").classList.remove("hidden");
+  $("auth-message").textContent = message;
+  if (isNarrowLayout()) setSidebarOpen(true, false);
+  $("api-key").focus();
+}
+
+function visibleApprovalText(value) {
+  return Array.from(String(value ?? "")).map((character) => {
+    if (character === "\n" || character === "\t") return character;
+    if (!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(character)) return character;
+    return `\\u${character.codePointAt(0).toString(16).padStart(4, "0")}`;
+  }).join("");
+}
 
 /* ─────────────────────────── markdown ─────────────────────────── */
 
@@ -204,6 +257,119 @@ function wireCopy() {
   );
 }
 
+function clearApproval() {
+  state.approval = null;
+  $("approval-panel").classList.add("hidden");
+  $("approval-output").classList.add("hidden");
+  $("approval-output").textContent = "";
+  delete $("approval-panel").dataset.status;
+}
+
+function showApproval(approval) {
+  state.approval = {
+    id: approval.id,
+    callId: approval.call_id || "",
+    status: "pending",
+    expiresAt: approval.expires_at,
+  };
+  $("approval-panel").classList.remove("hidden");
+  $("approval-panel").dataset.status = "pending";
+  $("approval-title").textContent = "Review this action";
+  $("approval-state").textContent = "Approval required";
+  $("approval-tool").textContent = visibleApprovalText(approval.tool);
+  $("approval-summary").textContent = visibleApprovalText(approval.summary);
+  $("approval-output").textContent = "";
+  $("approval-output").classList.add("hidden");
+  $("approve-action").disabled = false;
+  $("deny-action").disabled = false;
+  $("approve-action").classList.remove("hidden");
+  $("deny-action").classList.remove("hidden");
+  $("deny-action").focus();
+  scrollToBottom();
+}
+
+function updateApproval(status, approvalId, callId, output) {
+  const active = state.approval;
+  if (!active) return;
+  if (approvalId && approvalId !== active.id) return;
+  if (!approvalId && callId && callId !== active.callId) return;
+
+  const labels = {
+    pending: "Approval required",
+    approving: "Approval in progress",
+    denying: "Denial in progress",
+    approved: "Approved · running",
+    running: "Running",
+    denied: "Denied · nothing ran",
+    expired: "Expired · nothing ran",
+    completed: "Completed",
+    failed: "Failed",
+    cancelled: "Cancelled · nothing ran",
+    interrupted: "Stopped · action outcome unknown",
+  };
+  const titles = {
+    pending: "Review this action",
+    approving: "Approving action",
+    denying: "Denying action",
+    approved: "Action running",
+    running: "Action running",
+    denied: "Action denied",
+    expired: "Approval expired",
+    completed: "Action completed",
+    failed: "Action failed",
+    cancelled: "Action cancelled",
+    interrupted: "Action may still have run",
+  };
+  active.status = status === "approved" ? "running" : status;
+  $("approval-panel").dataset.status = active.status;
+  $("approval-state").textContent = labels[status] || status;
+  $("approval-title").textContent = titles[status] || "Action status";
+  const deciding = active.status === "pending";
+  $("approve-action").classList.toggle("hidden", !deciding);
+  $("deny-action").classList.toggle("hidden", !deciding);
+  $("approve-action").disabled = !deciding;
+  $("deny-action").disabled = !deciding;
+  if (output != null) {
+    $("approval-output").textContent = visibleApprovalText(output);
+    $("approval-output").classList.remove("hidden");
+  }
+}
+
+async function resolveApproval(approved) {
+  const active = state.approval;
+  if (!active || active.status !== "pending") return;
+  active.status = approved ? "approving" : "denying";
+  $("approve-action").disabled = true;
+  $("deny-action").disabled = true;
+  $("approval-state").textContent = approved ? "Approving…" : "Denying…";
+  try {
+    const res = await fetch(`/v1/approvals/${encodeURIComponent(active.id)}`, {
+      method: "POST",
+      headers: requestHeaders(true),
+      body: JSON.stringify({ approved }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      if (res.status === 401) showAuthPrompt("Enter the server's current API key.");
+      throw new Error(err?.error?.message || `HTTP ${res.status}`);
+    }
+    const body = await res.json();
+    if (
+      state.approval?.id === active.id
+      && ["approving", "denying"].includes(state.approval.status)
+    ) {
+      updateApproval(body.status, active.id, active.callId);
+    }
+  } catch (error) {
+    if (
+      state.approval?.id === active.id
+      && ["approving", "denying"].includes(state.approval.status)
+    ) {
+      updateApproval("failed", active.id, active.callId, error.message);
+    }
+  }
+}
+
 /* ─────────────────────────── streaming ─────────────────────────── */
 
 async function send() {
@@ -211,6 +377,7 @@ async function send() {
   const content = input.value.trim();
   if (!content || state.streaming) return;
 
+  clearApproval();
   input.value = "";
   input.style.height = "auto";
   state.messages.push({ role: "user", content });
@@ -291,13 +458,19 @@ async function send() {
   try {
     const res = await fetch("/v1/chat/completions", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: payload, stream: true, ...requestSettings() }),
+      headers: requestHeaders(true),
+      body: JSON.stringify({
+        messages: payload,
+        stream: true,
+        enable_tools: $("enable-tools").checked,
+        ...requestSettings(),
+      }),
       signal: state.controller.signal,
     });
 
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
+      if (res.status === 401) showAuthPrompt("Enter the server's current API key.");
       throw new Error(err?.error?.message || `HTTP ${res.status}`);
     }
 
@@ -347,6 +520,18 @@ async function send() {
 
         if (evt.ghuumi) {
           const k = evt.ghuumi;
+          if (k.event === "approval_required") {
+            showApproval(k.approval);
+            continue;
+          }
+          if (k.event === "approval_status") {
+            updateApproval(k.status, k.approval_id, k.call_id);
+            continue;
+          }
+          if (k.event === "tool_result") {
+            updateApproval(k.status, null, k.call_id, k.output);
+            continue;
+          }
           updateStats(k);
           if (k.thinking_ms != null) thinkingMs = k.thinking_ms;
           meta = `${k.tokens_per_second ?? "?"} tok/s · first token ${Math.round(k.time_to_first_token_ms ?? 0)}ms · ${k.completion_tokens ?? 0} tokens`;
@@ -367,12 +552,32 @@ async function send() {
     state.messages.push(finished(acc, reasoning, thinkingMs, thinkStart, thinkEnd, meta, note));
   } catch (e) {
     if (e.name === "AbortError") {
+      if (["pending", "denying"].includes(state.approval?.status)) {
+        updateApproval("cancelled", state.approval.id, state.approval.callId);
+      } else if (["approving", "running"].includes(state.approval?.status)) {
+        updateApproval(
+          "interrupted",
+          state.approval.id,
+          state.approval.callId,
+          "The stream stopped after approval; the action may have run. Check its effects before retrying.",
+        );
+      }
       if (acc || reasoning) {
         state.messages.push(
           finished(acc, reasoning, thinkingMs, thinkStart, thinkEnd, "stopped", "Stopped before answering.")
         );
       }
     } else {
+      if (["pending", "denying"].includes(state.approval?.status)) {
+        updateApproval("failed", state.approval.id, state.approval.callId, e.message);
+      } else if (["approving", "running"].includes(state.approval?.status)) {
+        updateApproval(
+          "interrupted",
+          state.approval.id,
+          state.approval.callId,
+          `${e.message} The action was already approved; its outcome is unknown.`,
+        );
+      }
       state.messages.push({ role: "error", content: `**Request failed:** ${e.message}` });
     }
   } finally {
@@ -489,6 +694,26 @@ async function refreshInfo() {
     const info = await res.json();
     state.info = info;
     $("academic-link").hidden = !info.academic_enabled;
+    if (info.auth_required && !state.apiKey) {
+      $("auth-panel").classList.remove("hidden");
+    } else if (!$("auth-message").textContent.includes("current API key")) {
+      $("auth-panel").classList.add("hidden");
+    }
+
+    const access = info.tool_access || {};
+    $("enable-tools").disabled = !access.available;
+    if (!access.available) $("enable-tools").checked = false;
+    $("tool-availability").textContent = access.available
+      ? "Project tools are available to this chat."
+      : "Start the server or app with --workspace DIR to enable tools.";
+    $("tool-workspace").hidden = !access.workspace;
+    $("tool-workspace").textContent = access.workspace || "";
+    $("tool-workspace").title = access.workspace || "";
+    $("tool-list").textContent = access.tools?.length
+      ? `Tools: ${access.tools.join(", ")}`
+      : "";
+    $("tool-errors").textContent = access.errors?.join("\n") || "";
+    $("tool-errors").classList.toggle("hidden", !(access.errors?.length));
 
     const dot = $("status-dot");
     const txt = $("status-text");
@@ -556,6 +781,31 @@ function init() {
 
   $("send-btn").addEventListener("click", send);
   $("stop-btn").addEventListener("click", () => state.controller?.abort());
+  $("approve-action").addEventListener("click", () => resolveApproval(true));
+  $("deny-action").addEventListener("click", () => resolveApproval(false));
+  $("sidebar-toggle").addEventListener("click", () => setSidebarOpen(true));
+  $("sidebar-close").addEventListener("click", () => setSidebarOpen(false));
+  $("sidebar-backdrop").addEventListener("click", () => setSidebarOpen(false));
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && $("sidebar").classList.contains("is-open")) {
+      setSidebarOpen(false);
+    }
+  });
+  window.addEventListener("resize", () => {
+    if (!isNarrowLayout()) setSidebarOpen(false, false);
+  });
+  $("save-api-key").addEventListener("click", () => {
+    state.apiKey = $("api-key").value.trim();
+    $("api-key").value = "";
+    $("auth-message").textContent = state.apiKey
+      ? "Key kept in memory until this page reloads or closes."
+      : "No key set.";
+    if (state.apiKey) $("auth-panel").classList.add("hidden");
+    refreshInfo();
+  });
+  $("api-key").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") $("save-api-key").click();
+  });
 
   $("clear-btn").addEventListener("click", () => {
     state.messages = [];
@@ -572,6 +822,7 @@ function init() {
     syncControls();
   });
   syncControls();
+  setSidebarOpen(false, false);
 
   $("swap-btn").addEventListener("click", async () => {
     const btn = $("swap-btn");
@@ -580,11 +831,12 @@ function init() {
     try {
       const res = await fetch("/v1/backend", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: requestHeaders(true),
         body: JSON.stringify({ name: $("swap-backend").value, model: $("swap-model").value.trim() }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
+        if (res.status === 401) showAuthPrompt("Enter the server's current API key.");
         throw new Error(err?.error?.message || `HTTP ${res.status}`);
       }
     } catch (e) {

@@ -1,6 +1,8 @@
 # `ui\styles.css`
 
-> The UI's only stylesheet: 243 hand-written lines with no framework, preprocessor or build step. It defines one dark theme from 16 custom properties and a two-column grid that never lets the conversation push the composer off-screen. It is also the visual half of every state that `ui\app.js` toggles.
+> The UI's only stylesheet: hand-written CSS with no framework, preprocessor or
+> build step. It defines the dark chat shell plus the tool/auth and approval
+> states that `ui\app.js` toggles.
 
 **Read this when:**
 - you change the theme, the layout or the breakpoint;
@@ -15,6 +17,8 @@
 
 - the static shell in `ui\index.html`: sidebar panels, controls, the composer, the Think pill;
 - the markup `ui\app.js` builds at runtime: message rows (`messageEl()`), markdown (`renderMarkdown()`), thinking panels (`thinkingHtml()` and the live panel in `send()`), the streaming cursor, notes and the stats line.
+- the request approval region: exact command/script/diff summary, warning, result
+  output and pending/running/denied/failed/completed state.
 
 `index.html` loads it render-blocking from `<head>` (line 7). The server serves it from the repo's `ui\` folder at `/static/styles.css`, with the type pinned to `text/css` (`src\ghuumi\server\app.py:43-47`), because browsers ignore a stylesheet served as `text/plain`.
 
@@ -67,6 +71,9 @@ There are four layers:
 | `.pill[aria-pressed="true"]` | `syncControls()` (481) | `--accent` text, an `--accent-dim` border and a 9% accent tint (229–230) |
 | `.msg.user`, `.msg.assistant`, `.msg.error` | `messageEl()` sets `class="msg <role>"` (127) | avatar colours (152–154); red error text (157) |
 | `button:disabled` | the **Load model** button while a swap runs (577) | faded, not-allowed cursor (123) |
+| `#approval-panel[data-status=...]` | `showApproval()` / `updateApproval()` | warning border and state label; green on completed, red on failed |
+| `.tool-workspace`, `.tool-list`, `.tool-errors` | `refreshInfo()` | safe metadata from `/v1/info`; long paths ellipsize and MCP failures stay visible |
+| `#sidebar.is-open`, `.sidebar-backdrop.is-open` | `setSidebarOpen()` | At ≤ 860 px, the desktop sidebar becomes an off-canvas drawer; the backdrop and close button make it keyboard and touch reachable. |
 
 The colour pairs that matter, as WCAG 2 contrast ratios (computed from the token values):
 

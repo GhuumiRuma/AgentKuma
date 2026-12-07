@@ -15,13 +15,16 @@
 `create_app(config)` builds the ASGI app in this order:
 
 1. `setup_logging(config.telemetry.log_level, fmt=config.telemetry.log_format)`.
-2. A lifespan that calls `AppState.start_loading()` on startup and `AppState.shutdown()` on exit.
-3. `app.state.ghuumi = AppState(config)`.
-4. CORS middleware.
-5. The `GhuumiError` exception handler.
-6. The router from `src\ghuumi\server\routes_chat.py`, then the open `GET /v1/education` router ([`routes_education.md`](routes_education.md)).
-7. If `academic.enabled` is true: create the persistent source catalogue, a two-slot network semaphore, and register the authenticated `/v1/academic` router. Disabled mode creates neither routes nor database.
-8. If `server.serve_ui` is true and `UI_DIR` exists: the UI, with `ui\` mounted at `/static`, `GET /` serving `ui\index.html` and `GET /education` serving `ui\education.html`.
+2. Refuse workspace tools on a non-loopback host unless a non-empty
+   `server.api_key` is set, and require explicit `server.tool_origins` for a
+   named non-loopback host.
+3. A lifespan that calls `AppState.start_loading()` on startup and `AppState.shutdown()` on exit.
+4. `app.state.ghuumi = AppState(config)`.
+5. CORS middleware.
+6. The `GhuumiError` exception handler.
+7. The router from `src\ghuumi\server\routes_chat.py`, then the open `GET /v1/education` router ([`routes_education.md`](routes_education.md)).
+8. If `academic.enabled` is true: create the persistent source catalogue, a two-slot network semaphore, and register the authenticated `/v1/academic` router.
+9. If `server.serve_ui` is true and `UI_DIR` exists: mount the static UI.
 
 `run(config)` serves that app with uvicorn; `ghuumi serve` calls it.
 
@@ -49,6 +52,16 @@ If loading ran inside a synchronous startup hook, the port would stay closed and
 
 **Bounded admission.** On one GPU, admitting every concurrent request makes all of them slower, then hits CUDA OOM, which kills the process. An `asyncio.Semaphore(server.max_concurrent_requests)` turns that crash into queueing.
 
+**One shared action state, many request-local approvers.** When a workspace is
+configured, startup builds a normal stateless agent and a tool-capable template.
+Each opted-in streaming request clones the latter with its own approver. The
+clone shares backend and MCP connections, not mutable approval state. A process
+wide `action_lock` serializes approved side effects, while `ApprovalBroker`
+owns random, expiring, single-use records bound to both request and client.
+The tool-capable `ChatAgent` is constructed in a worker thread so a slow MCP
+server cannot block health/status requests. Both `ToolBelt` and `ChatAgent`
+close acquired MCP connections when later validation fails during construction.
+
 **One error contract.** Domain errors carry their own `http_status` and `hint`, so a single handler maps every one to `{"error": {"message", "type", "hint"}}` without leaking stack traces. The full table is in `docs\howto\src\ghuumi\core\errors.md`.
 
 **Pinned MIME types.** On Windows, Python's `mimetypes` reads the registry (`HKEY_CLASSES_ROOT\.css` and `HKEY_CLASSES_ROOT\.js`, value `Content Type`). Some installers set those to `text/plain` or a legacy type. `StaticFiles` would then serve `styles.css` as `text/plain`, and browsers refuse to apply a stylesheet with a non-CSS MIME type, so the UI renders unstyled on that machine only. Scripts get the same strict check when loaded as modules or with `X-Content-Type-Options: nosniff`, which matters for the academic dashboard's native ES modules under `/static/academic/`. `add_type` overrides the registry, so every machine serves the same headers.
@@ -73,10 +86,12 @@ The `error` state is **sticky**. `start_loading()` creates the load task only on
 - Streaming requests hold a slot for the stream's whole life, including thinking time.
 - Introspection endpoints never wait for one.
 
-**Hot-swap (`swap_backend`) runs these steps under `_lock`.**
+**Hot-swap (`swap_backend`) first closes pending approvals and waits for
+`action_lock`, then runs these steps under `_lock`.**
 
-1. Close the old backend, so its VRAM is freed before the new model allocates.
-2. Clear `backend`, `agent`, `load_error`, and `_load_task`.
+1. Close the shared MCP connections and old backend, so their resources are
+   released before the new model allocates.
+2. Clear `backend`, `agent`, `tool_agent`, `load_error`, and `_load_task`.
 3. Apply the overrides to `config.backend` with `model_copy(update=...)`. This step is **not validated**.
 4. Load the new backend.
 
@@ -110,6 +125,10 @@ If the new backend fails:
 | `Metrics.record` | `record(self, *, prompt: int, completion: int, latency_ms: float) -> None` | Add one **successful** generation. |
 | `Metrics.snapshot` | `snapshot(self) -> dict[str, Any]` | `uptime_s`, `requests`, `errors`, `prompt_tokens`, `completion_tokens`, `avg_latency_ms`, `avg_tokens_per_second`; served at `/metrics` and inside `/v1/info`. |
 | `AppState` | `AppState(config: GhuumiConfig)` | `config`, `backend: Backend \| None`, `agent: ChatAgent \| None`, `metrics`, `semaphore`, `load_error: str \| None`. |
+| `ApprovalBroker` | `ApprovalBroker(timeout_s: float)` | Single-use web decisions; stores no action after resolution or expiry. |
+| `AppState.request_agent` | `request_agent(approver) -> ChatAgent` | Clone the tool template with one request's approver, action lock, and forced MCP approval. |
+| `AppState.tool_access` | `tool_access() -> dict` | Safe UI metadata: workspace, tool names and MCP names/errors, never connection commands or credentials. |
+| `AppState.trusted_tool_origins` | `trusted_tool_origins() -> frozenset[str]` | Explicit `server.tool_origins`, or exact loopback origins derived from the configured port. |
 | `AppState.ready` | `ready -> bool` (property) | `agent is not None and load_error is None`. |
 | `AppState.start_loading` | `start_loading(self) -> None` | Schedule `_load()` as a task, once. |
 | `AppState.ensure_ready` | `async ensure_ready(self, timeout_s: float = 600.0) -> ChatAgent` | Start the load if needed, wait (shielded) up to `timeout_s`, and return the agent. Otherwise raise `BackendError`: `Backend failed to load: ...` (hint: check the logs or try `--backend echo`) or `Backend is still loading.` (hint: `Retry in a few seconds.`). |
@@ -228,7 +247,7 @@ curl.exe -sI http://127.0.0.1:8080/static/app.js        # content-type: text/jav
 - `src\ghuumi\server\routes_chat.py` — endpoints that use `AppState`, the semaphore, and metrics.
 - `src\ghuumi\server\schemas.py` — wire models.
 - `src\ghuumi\core\errors.py` — `GhuumiError.http_status` and `hint`, which the handler serializes.
-- `src\ghuumi\agent\chat.py` — `ChatAgent`, constructed before the load, so a bad knowledge pack, documentation index or tool name fails before the model takes memory. It is built without an approver, so the tools that change things or use the project folder are never offered over HTTP (`docs\howto\src\ghuumi\agent\tools.md`).
+- `src\ghuumi\agent\chat.py` — `ChatAgent`, constructed before the load. The plain shared agent withholds side effects; configured web requests clone the tool template with a one-request approver (`docs\howto\src\ghuumi\agent\tools.md`).
 - `src\ghuumi\backends\base.py` — `load()`/`aclose()` lifecycle used by load, swap, and shutdown.
 - `src\ghuumi\core\logging.py` — `setup_logging`.
 - `ui\index.html`, `ui\app.js`, `ui\styles.css` — served from `/` and `/static`. `app.js` calls `/v1/chat/completions`, `/v1/info`, and `/v1/backend`.

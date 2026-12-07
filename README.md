@@ -71,8 +71,8 @@ Full walkthrough with troubleshooting: [`docs/QUICKSTART.md`](docs/QUICKSTART.md
 
 | Command | What it does |
 |---|---|
-| `ghuumi serve` | Web UI + OpenAI-compatible API |
-| `ghuumi app` | Ghuumi as a desktop app: the chat in its own window, the model stopped when you close it. `ghuumi app -c qwen36 --install` adds **Ghuumi** and **Ghuumi (gaming)** icons to the desktop and Start menu ([how](docs/howto/src/ghuumi/desktop.md)) |
+| `ghuumi serve` | Web UI + OpenAI-compatible API; add `--workspace DIR` for approved project tools |
+| `ghuumi app` | Ghuumi as a desktop app: the chat in its own window, with the same approval flow as the web UI and the model stopped when you close it. `ghuumi app -c qwen36 --install` adds **Ghuumi** and **Ghuumi (gaming)** icons ([how](docs/howto/src/ghuumi/desktop.md)) |
 | `ghuumi chat` | Terminal REPL, no server in between. `--workspace DIR` lets it create and edit files and run builds and tests in that folder, with your yes for each change and command |
 | `ghuumi info` | Versions, GPU, which optional components are installed |
 | `ghuumi config` | Print the fully merged configuration — run this when something ignores your settings |
@@ -133,8 +133,58 @@ It can then list, read, create and edit files in that folder, and run `python`,
 `node`, `npm`, `npx` and `dotnet` there, never a shell. It shows you each change as a
 diff and each command line first, and does it only if you answer `y`. Paths outside
 the folder are refused, but approved commands run with your permissions, so read them.
-The server and web UI never offer these tools, because they cannot ask
-([details](docs/howto/src/ghuumi/cli.md#let-it-work-in-a-project-folder-ghuumi-chat---workspace)).
+The server and desktop reuse a request-scoped approval flow: each side-effecting
+call is paused in the stream until the same browser tab approves the exact prepared
+action. Ordinary OpenAI-compatible requests stay tool-free unless they explicitly
+opt in to the streamed approval protocol.
+
+### Shell commands and Playwright
+
+`run_command` remains an argv-only runner: it does not send commands through a
+shell. To opt in to PowerShell, PowerShell 7, or Command Prompt, name the shell
+explicitly:
+
+```powershell
+ghuumi chat  -c qwen36 -w C:\projects\my-app --shell powershell
+ghuumi serve -c qwen36 -w C:\projects\my-app --shell pwsh
+ghuumi app   -c qwen36 -w C:\projects\my-app --shell cmd
+```
+
+Every shell receives the same timeout, reduced environment, process-tree cleanup
+and pre-execution check as other commands. Approval shows the exact script,
+interpreter and folder. The script runs with **your user permissions**; workspace
+path confinement is not a shell sandbox.
+
+Tool actions accept only a trusted browser origin. The local defaults allow the
+exact loopback UI origins. A server bound to a named non-loopback host needs a
+non-empty `server.api_key` and an explicit `server.tool_origins` list.
+
+Interactive browser tools come from Microsoft's Playwright MCP server; Ghuumi
+does not confuse the `playwright` prompt guidance with executable browser tools.
+Save this as `playwright-mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest"],
+      "forceApproval": true
+    }
+  }
+}
+```
+
+Then start the desired interface with the same project folder:
+
+```powershell
+ghuumi serve -c qwen36 -w C:\projects\my-app --mcp-file .\playwright-mcp.json
+```
+
+Install Node/npm and the Playwright browser prerequisites yourself first. Ghuumi
+does not silently install packages or browsers. With `forceApproval` enabled,
+every MCP browser call asks first, including calls listed in another config as
+`autoApprove`; the web/desktop path also forces approval for all MCP calls.
 
 **Build any kind of app.** With a project folder the agent also has `scaffold_app`
 (static web, Python CLI or API, Node CLI or web, or a blank start for anything else),
@@ -273,7 +323,7 @@ scripts/       setup.ps1 (install), verify.ps1 (layered self-check),
                get-llama-server.ps1 (inference engine), check_graders.py (grader proof),
                overnight.ps1 (frees the GPU and runs a long job while you sleep)
 docs/howto/    a page for every source file
-tests/         pytest suite (1472 tests), runs with no GPU in under a minute
+tests/         pytest suite (1505 tests), runs with no GPU in under a minute
 ```
 
 ## Requirements

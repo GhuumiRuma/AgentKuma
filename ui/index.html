@@ -18,7 +18,17 @@
         <h1>Ghuumi</h1>
         <p id="version">local agent</p>
       </div>
+      <button id="sidebar-close" class="mobile-only secondary" type="button"
+              aria-label="Close controls">Close</button>
     </header>
+
+    <section class="panel hidden" id="auth-panel">
+      <div class="panel-title">API access</div>
+      <small class="muted">This server requires its configured API key.</small>
+      <input type="password" id="api-key" autocomplete="off" placeholder="Bearer token" />
+      <button id="save-api-key" class="secondary">Use key</button>
+      <small class="muted" id="auth-message">Kept only in page memory; re-enter after reload.</small>
+    </section>
 
     <section class="panel">
       <div class="panel-title">Status</div>
@@ -33,6 +43,19 @@
         <dt>dtype</dt><dd id="fact-dtype">—</dd>
         <dt>context</dt><dd id="fact-context">—</dd>
       </dl>
+    </section>
+
+    <section class="panel" id="tool-panel">
+      <div class="panel-title">Agent tools</div>
+      <small class="muted" id="tool-availability">No project folder is enabled.</small>
+      <code class="tool-workspace" id="tool-workspace" hidden></code>
+      <label class="check">
+        <input type="checkbox" id="enable-tools" disabled />
+        <span>Allow tools for this chat</span>
+      </label>
+      <small class="muted">Every command, file change and browser action waits for approval.</small>
+      <small class="tool-list" id="tool-list"></small>
+      <small class="tool-errors hidden" id="tool-errors"></small>
     </section>
 
     <section class="panel">
@@ -101,9 +124,13 @@
       <a href="/docs" target="_blank" rel="noopener">API docs ↗</a>
     </footer>
   </aside>
+  <button id="sidebar-backdrop" class="sidebar-backdrop" type="button"
+          aria-label="Close controls" tabindex="-1"></button>
 
   <!-- ─────────────── Main: conversation ─────────────── -->
   <main id="main">
+    <button id="sidebar-toggle" class="mobile-only sidebar-toggle" type="button"
+            aria-controls="sidebar" aria-expanded="false">Controls</button>
     <div id="messages">
       <div class="empty-state">
         <h2>Ask anything</h2>
@@ -115,6 +142,26 @@
         </div>
       </div>
     </div>
+
+    <section id="approval-panel" class="approval-panel hidden" aria-live="assertive"
+             aria-labelledby="approval-title">
+      <div class="approval-heading">
+        <div>
+          <p class="approval-state" id="approval-state">Approval required</p>
+          <h2 id="approval-title">Review this action</h2>
+        </div>
+        <span id="approval-tool" class="approval-tool"></span>
+      </div>
+      <pre id="approval-summary" tabindex="0"></pre>
+      <p class="approval-warning">
+        Approval gives this action your permissions. It may access other folders or the network.
+      </p>
+      <pre id="approval-output" class="approval-output hidden" tabindex="0"></pre>
+      <div class="approval-actions">
+        <button id="deny-action" class="secondary danger">Deny</button>
+        <button id="approve-action">Approve</button>
+      </div>
+    </section>
 
     <div id="composer">
       <div class="composer-inner">

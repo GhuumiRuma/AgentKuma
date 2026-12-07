@@ -19,10 +19,10 @@ Approval is the safety property
 A tool that only reads (``read_only = True``) runs as soon as the model asks.
 Any other tool runs in two steps: `prepare()` checks the arguments and describes
 exactly what would happen (a diff, a command line) without doing it, and the
-`Action` it returns is applied only after the approver, the person at the
-terminal, says yes. Interfaces that cannot ask (the HTTP server, the web UI,
-eval and benchmarks) are never offered those tools, nor the project-folder
-tools: `ToolBelt` withholds them, so the model cannot even request them.
+`Action` it returns is applied only after the approver says yes. Plain HTTP,
+eval and benchmark interfaces with no approval channel withhold them. The web
+and desktop app receive a request-local approver; the shared tool agent is never
+mutated with one client's pending decision.
 
 Everything a tool receives comes from the model, and everything it returns
 (file contents, command output) goes back to the model. Treat both as untrusted:
@@ -49,6 +49,8 @@ discovered automatically through the ``ghuumi.tools`` entry-point group.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
 import datetime as _dt
 import json
 from abc import ABC, abstractmethod
@@ -67,7 +69,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 T = TypeVar("T")
 
-#: What `ghuumi chat --workspace DIR` adds to ``agent.enabled_tools``.
+#: What `chat`, `serve` and `app` add for ``--workspace DIR``.
 WORKSPACE_TOOLS = ("list_files", "read_file", "write_file", "edit_file", "run_command", "scaffold_app")
 
 
@@ -87,6 +89,8 @@ class ApprovalRequest:
     arguments: dict[str, Any]
     #: Exactly what will happen: the diff, or the program and its arguments.
     summary: str
+    #: The backend's identifier for this tool call, when one supplied it.
+    call_id: str | None = None
 
 
 #: Answers an `ApprovalRequest`: True runs the action, False declines it.
@@ -210,8 +214,8 @@ class ToolBelt:
 
     Tools that change things (``read_only = False``) or work in the project
     folder (``needs_workspace``) are offered only when there is an `approver`.
-    Without one they are left out and listed in `withheld`: an interface that
-    cannot ask must not change anything, and must not show the folder either.
+    Without one they are left out and listed in `withheld`. The server creates
+    request-local clones with an approver only for explicitly opted-in streams.
     """
 
     def __init__(
@@ -223,32 +227,44 @@ class ToolBelt:
         mcp_servers: Sequence[McpServerConfig] = (),
     ) -> None:
         self.approver = approver
+        self.action_lock: asyncio.Lock | None = None
+        self.force_approval_names: frozenset[str] = frozenset()
         self.tools: dict[str, Tool] = {}
         self.withheld: list[str] = []
         self.mcp_errors: list[str] = []
+        self.mcp_connections: list[Any] = []
         self.workspace: Workspace | None = None
-        if mcp_servers:
-            if approver is None:
-                self.withheld.extend(f"mcp:{s.name}" for s in mcp_servers)
-            else:
-                from ghuumi.agent.mcp import connect_servers
+        try:
+            if mcp_servers:
+                if approver is None:
+                    self.withheld.extend(f"mcp:{s.name}" for s in mcp_servers)
+                else:
+                    from ghuumi.agent.mcp import connect_servers
 
-                found, _conns, self.mcp_errors = connect_servers(list(mcp_servers))
-                self.tools.update(found)
-                for line in self.mcp_errors:
-                    logger.warning(line)
-        for name in dict.fromkeys(names):
-            cls = TOOLS.get(name)
-            gated = not getattr(cls, "read_only", True) or getattr(cls, "needs_workspace", False)
-            if gated and approver is None:
-                self.withheld.append(name)
-                continue
-            if getattr(cls, "needs_workspace", False):
-                if self.workspace is None:
-                    self.workspace = _open_workspace(workspace)
-                self.tools[name] = cls(self.workspace)
-            else:
-                self.tools[name] = cls()
+                    found, self.mcp_connections, self.mcp_errors = connect_servers(
+                        list(mcp_servers)
+                    )
+                    self.tools.update(found)
+                    for line in self.mcp_errors:
+                        logger.warning(line)
+            for name in dict.fromkeys(names):
+                cls = TOOLS.get(name)
+                gated = (
+                    not getattr(cls, "read_only", True)
+                    or getattr(cls, "needs_workspace", False)
+                )
+                if gated and approver is None:
+                    self.withheld.append(name)
+                    continue
+                if getattr(cls, "needs_workspace", False):
+                    if self.workspace is None:
+                        self.workspace = _open_workspace(workspace)
+                    self.tools[name] = cls(self.workspace)
+                else:
+                    self.tools[name] = cls()
+        except BaseException:
+            self.close()
+            raise
 
     def __bool__(self) -> bool:
         return bool(self.tools)
@@ -259,28 +275,72 @@ class ToolBelt:
     def descriptions(self) -> list[str]:
         return [f"{t.name}: {t.description}" for t in self.tools.values()]
 
-    async def invoke(self, name: str, arguments: dict[str, Any]) -> str:
+    def with_approver(
+        self,
+        approver: Approver,
+        *,
+        action_lock: asyncio.Lock | None = None,
+        force_approval_names: Sequence[str] = (),
+    ) -> ToolBelt:
+        """Return a request-local belt over the same tools and MCP connections."""
+        clone = object.__new__(type(self))
+        clone.__dict__ = self.__dict__.copy()
+        clone.approver = approver
+        clone.action_lock = action_lock
+        clone.force_approval_names = frozenset(force_approval_names)
+        return clone
+
+    def close(self) -> None:
+        """Close this belt's shared MCP connections once."""
+        connections, self.mcp_connections = self.mcp_connections, []
+        for conn in connections:
+            conn.close()
+
+    async def invoke(
+        self, name: str, arguments: dict[str, Any], *, call_id: str | None = None
+    ) -> str:
         """Run one call and return its result as text; never raises for tool failures."""
         tool = self.tools.get(name)
         if tool is None:
             return f"ERROR: unknown tool '{name}'. Available: {', '.join(self.tools) or 'none'}"
         shown = json.dumps(arguments, ensure_ascii=False, default=str)
         logger.info("tool call: %s(%s)", name, shown if len(shown) <= 200 else shown[:200] + "…")
-        if tool.read_only:
-            return await tool.safe_run(**arguments)
+        if tool.read_only and name not in self.force_approval_names:
+            return await tool.safe_run(**copy.deepcopy(arguments))
         if self.approver is None:
             # Unreachable through __init__, which withholds these tools; kept
             # so a hand-built belt still cannot change anything unasked.
             return f"ERROR: tool '{name}' needs approval, and nobody here can give it. Nothing was done."
-        action = await tool.safe_prepare(**arguments)
+        prepared_arguments = copy.deepcopy(arguments)
+        action = await tool.safe_prepare(**prepared_arguments)
         if isinstance(action, str):
             return action  # invalid: the user is not asked about a change that cannot happen
-        request = ApprovalRequest(tool=name, arguments=dict(arguments), summary=action.summary)
+        request = ApprovalRequest(
+            tool=name,
+            arguments=prepared_arguments,
+            summary=action.summary,
+            call_id=call_id,
+        )
         if not await self.approver(request):
             logger.info("tool call declined: %s", name)
             return declined(name)
         logger.info("tool call approved: %s", name)
-        return await tool.safe_apply(action)
+        if self.action_lock is None:
+            return await self._apply(tool, action)
+        async with self.action_lock:
+            return await self._apply(tool, action)
+
+    @staticmethod
+    async def _apply(tool: Tool, action: Action) -> str:
+        """Keep a cancelling caller attached until the action settles."""
+        worker = asyncio.create_task(tool.safe_apply(action))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await worker
+            raise
 
 
 def _open_workspace(config: WorkspaceConfig | None) -> Workspace:
@@ -289,7 +349,7 @@ def _open_workspace(config: WorkspaceConfig | None) -> Workspace:
     if config is None or not config.root:
         raise ConfigError(
             "The project-folder tools are enabled, but no project folder is set.",
-            hint="Start the chat with `ghuumi chat --workspace DIR`, or set agent.workspace.root.",
+            hint="Start chat, serve or app with `--workspace DIR`, or set agent.workspace.root.",
         )
     return Workspace(config)
 
@@ -301,4 +361,5 @@ TOOLS.register_lazy("read_file", "ghuumi.agent.workspace:ReadFileTool")
 TOOLS.register_lazy("write_file", "ghuumi.agent.workspace:WriteFileTool")
 TOOLS.register_lazy("edit_file", "ghuumi.agent.workspace:EditFileTool")
 TOOLS.register_lazy("run_command", "ghuumi.agent.commands:RunCommandTool")
+TOOLS.register_lazy("run_shell", "ghuumi.agent.commands:RunShellTool")
 TOOLS.register_lazy("scaffold_app", "ghuumi.agent.apps:ScaffoldAppTool")

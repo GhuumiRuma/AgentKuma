@@ -75,20 +75,24 @@ class ChatAgent:
             approver=approver,
             mcp_servers=config.agent.mcp_servers,
         )
-        if self.tools.withheld:
-            logger.warning(
-                "not offering %s: they need approval, and nobody here can give it",
-                ", ".join(self.tools.withheld),
-            )
-        self._specs = self.tools.specs() if self.tools else None
-        # The chat template renders the declarations into the prompt, so they
-        # use context too; estimated like the default token counter, rounded up.
-        self._tool_tokens = 0
-        if self._specs:
-            backend.check_tools(self._specs)
-            self._tool_tokens = int(len(json.dumps(self._specs)) / 3) + 150
-        self.knowledge = [load_pack(Path(path)) for path in config.agent.knowledge_files]
-        self.indexes = [open_index(Path(path)) for path in config.agent.knowledge_indexes]
+        try:
+            if self.tools.withheld:
+                logger.warning(
+                    "not offering %s: they need approval, and nobody here can give it",
+                    ", ".join(self.tools.withheld),
+                )
+            self._specs = self.tools.specs() if self.tools else None
+            # The chat template renders the declarations into the prompt, so they
+            # use context too; estimated like the default token counter, rounded up.
+            self._tool_tokens = 0
+            if self._specs:
+                backend.check_tools(self._specs)
+                self._tool_tokens = int(len(json.dumps(self._specs)) / 3) + 150
+            self.knowledge = [load_pack(Path(path)) for path in config.agent.knowledge_files]
+            self.indexes = [open_index(Path(path)) for path in config.agent.knowledge_indexes]
+        except BaseException:
+            self.tools.close()
+            raise
 
     # -- prompt assembly ----------------------------------------------------
 
@@ -146,6 +150,27 @@ class ChatAgent:
                 "or increase the context/history budget.",
             )
         return prepared
+
+    def with_approver(
+        self,
+        approver: Approver,
+        *,
+        action_lock: Any = None,
+        force_approval_names: Sequence[str] = (),
+    ) -> ChatAgent:
+        """Clone this agent for one request without mutating the shared tool belt."""
+        clone = object.__new__(type(self))
+        clone.__dict__ = self.__dict__.copy()
+        clone.tools = self.tools.with_approver(
+            approver,
+            action_lock=action_lock,
+            force_approval_names=force_approval_names,
+        )
+        clone._specs = clone.tools.specs() if clone.tools else None
+        clone._tool_tokens = (
+            int(len(json.dumps(clone._specs)) / 3) + 150 if clone._specs else 0
+        )
+        return clone
 
     def _apply_memory(self, messages: list[Message], budget: int) -> list[Message]:
         """Run the memory policy, first adding documentation excerpts to the latest question.
@@ -377,7 +402,9 @@ class ChatAgent:
             content = arguments
         else:
             try:
-                content = await self.tools.invoke(name, arguments)
+                content = await self.tools.invoke(
+                    name, arguments, call_id=str(call.get("id") or "")
+                )
             except Exception as exc:  # noqa: BLE001 - reported to the model, like any tool failure
                 logger.exception("tool call %s failed", name)
                 content = f"ERROR: tool '{name}' failed: {type(exc).__name__}: {exc}"

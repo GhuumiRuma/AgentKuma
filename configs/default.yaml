@@ -134,15 +134,17 @@ agent:
   # none            never trim; raise when it does not fit
   memory_policy: sliding_window
 
-  # Tools the model may call; see src/ghuumi/agent/tools.py. `ghuumi chat
-  # --workspace DIR` adds list_files, read_file, write_file, edit_file and
-  # run_command. ghuumi chat asks you before every change and command; the
-  # server, web UI, eval and bench cannot ask, so they never offer those tools.
+  # Tools the model may call; see src/ghuumi/agent/tools.py. `chat`, `serve` and
+  # `app` with --workspace DIR add the file tools and run_command. Terminal,
+  # web and desktop all ask before every changing action; plain API requests
+  # remain tool-free unless they explicitly opt in and stream approvals.
   enabled_tools: []
   max_tool_iterations: 10     # tool rounds per message; then it stops and asks
+  mcp_servers: []             # or pass repeatable --mcp-file (Playwright etc.)
   workspace:
-    root: null                # project folder; ghuumi chat --workspace DIR sets it
+    root: null                # project folder; chat/serve/app --workspace DIR sets it
     allowed_commands: [python, node, npm, npx, dotnet]  # bare names; shells are refused
+    allowed_shells: []        # opt in separately: powershell | pwsh | cmd; [] = off
     command_timeout_s: 300    # seconds per command (1-3600); the model may ask for less
     max_output_chars: 16000   # tool output the model reads, per call
     max_file_bytes: 262144    # largest file it reads or writes (256 KB)
@@ -159,6 +161,8 @@ server:
   cors_origins: ["*"]
   max_concurrent_requests: 8  # bounded admission; prevents CUDA OOM under load
   request_timeout_s: 600
+  approval_timeout_s: 120     # pending web/desktop tool actions fail closed after this
+  tool_origins: []            # exact HTTP(S) origins; [] derives loopback-only defaults
   serve_ui: true
   api_key: null               # when set, clients must send Authorization: Bearer <key>
 

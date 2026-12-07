@@ -145,7 +145,10 @@ print(asyncio.run(belt.invoke("write_file", {"path": "notes.md", "content": "# N
 # DENIED: the user declined this write_file call. Nothing was done. Do not retry it unchanged; ...
 ```
 
-Without an `approver`, `ToolBelt` withholds all five project-folder tools (`belt.withheld`), so nothing that cannot ask can see or change the folder.
+Without an `approver`, `ToolBelt` withholds all normal project-folder tools
+(`belt.withheld`). Terminal chat supplies `_approve`; the server clones a
+request-local web approver only when the stream opts in. A plain API, eval or
+benchmark cannot see the folder.
 
 ## How to extend it
 A new file tool subclasses `_WorkspaceTool` (it gets `self.workspace`, `needs_workspace = True` and argument checking through `self._arguments(kwargs)`), then registers in `src\ghuumi\agent\tools.py` with `TOOLS.register_lazy(...)`. Add it to `WORKSPACE_TOOLS` if `--workspace` should turn it on.
@@ -200,7 +203,7 @@ class CountLinesTool(_WorkspaceTool):
 | `ERROR: 'x' is 300.0 KB, over the 256.0 KB limit...` | A large or generated file. | Raise `agent.workspace.max_file_bytes` (up to 8 MB), or leave that file out of the task. |
 | `ERROR: cannot write 'x': Access is denied. It may be open in another program, or read-only.` | Windows locks files that are open in some programs (a running `.exe`, Excel). | Close the program, or stop the build that holds the file. |
 | A hard-linked file elsewhere did not get the change | Writes rename a new file over the name, which replaces the link rather than writing through it. | Expected; the other names keep the old content. |
-| A tool you enabled in `agent.enabled_tools` is missing in the server or web UI | They cannot ask for approval, so `ToolBelt` withholds the folder tools there (a warning is logged). | Use `ghuumi chat --workspace DIR`. |
+| A workspace tool is missing in the web UI | The request is on the plain no-approver path, no workspace was configured, or **Allow tools for this chat** is off. | Start `serve`/`app --workspace DIR` and enable the checkbox. |
 
 ## What it does not protect against
 - **Concurrent changes.** Another program that swaps a link into the folder between the last check and the rename. The window is small, but the checks are not atomic.
