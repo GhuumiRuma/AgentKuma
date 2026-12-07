@@ -18,7 +18,9 @@
 - the static shell in `ui\index.html`: sidebar panels, controls, the composer, the Think pill;
 - the markup `ui\app.js` builds at runtime: message rows (`messageEl()`), markdown (`renderMarkdown()`), thinking panels (`thinkingHtml()` and the live panel in `send()`), the streaming cursor, notes and the stats line.
 - the request approval region: exact command/script/diff summary, warning, result
-  output and pending/running/denied/failed/completed state.
+  output and pending/running/denied/failed/completed state, including a running
+  audit card for actions auto-approved by YOLO;
+- the slash-command listbox, command-only message role and YOLO mode badge.
 
 `index.html` loads it render-blocking from `<head>` (line 7). The server serves it from the repo's `ui\` folder at `/static/styles.css`, with the type pinned to `text/css` (`src\ghuumi\server\app.py:43-47`), because browsers ignore a stylesheet served as `text/plain`.
 
@@ -70,6 +72,9 @@ There are four layers:
 | `.thinking.live` | Added by `send()` (238–242); removed when the answer starts (341) | the label pulses (205) |
 | `.pill[aria-pressed="true"]` | `syncControls()` (481) | `--accent` text, an `--accent-dim` border and a 9% accent tint (229–230) |
 | `.msg.user`, `.msg.assistant`, `.msg.error` | `messageEl()` sets `class="msg <role>"` (127) | avatar colours (152–154); red error text (157) |
+| `.msg.command` | `addCommandMessage()` creates a local command result | amber slash avatar and warning-tinted bubble; excluded from model history |
+| `.command-menu`, `.command-option` | `syncCommandMenu()` and keyboard input | an anchored listbox above the composer; selected/hover rows use the elevated surface |
+| `.yolo-badge`, `.tool-command-status` | `syncControls()` from `state.yolo` | persistent amber mode warning in the composer and tool panel |
 | `button:disabled` | the **Load model** button while a swap runs (577) | faded, not-allowed cursor (123) |
 | `#approval-panel[data-status=...]` | `showApproval()` / `updateApproval()` | warning border and state label; green on completed, red on failed |
 | `.tool-workspace`, `.tool-list`, `.tool-errors` | `refreshInfo()` | safe metadata from `/v1/info`; long paths ellipsize and MCP failures stay visible |

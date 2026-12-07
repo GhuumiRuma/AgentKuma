@@ -31,6 +31,11 @@ const MAX_TOKEN_STEPS = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 // null = unlimited. Kept below the 32k reply cap so an answer still fits after
 // the thinking budget is spent.
 const BUDGET_STEPS = [256, 512, 1024, 2048, 4096, 8192, 16384, 24576, null];
+const FALLBACK_COMMANDS = [
+  { name: "/help", usage: "/help", description: "List available slash commands." },
+  { name: "/reset", usage: "/reset", description: "Clear conversation history without changing the tool policy." },
+  { name: "/yolo", usage: "/yolo [on|off|status]", description: "Toggle approval prompts for this chat session." },
+];
 
 function newClientId() {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
@@ -51,6 +56,8 @@ const state = {
   clientId,
   apiKey: "",
   approval: null,
+  yolo: false,
+  commandIndex: -1,
 };
 
 function requestHeaders(includeContentType = false) {
@@ -178,7 +185,7 @@ function assistantHtml(m) {
 function messageEl(role, html, meta) {
   const wrap = document.createElement("div");
   wrap.className = `msg ${role}`;
-  const label = role === "user" ? "You" : role === "error" ? "!" : "◈";
+  const label = role === "user" ? "You" : role === "error" ? "!" : role === "command" ? "/" : "◈";
   wrap.innerHTML =
     `<div class="avatar">${label}</div>` +
     `<div class="bubble">${html}${meta ? `<div class="msg-meta">${meta}</div>` : ""}</div>`;
@@ -224,7 +231,7 @@ function isNearBottom(el = $("messages"), slack = 120) {
 }
 
 function persist() {
-  const recent = state.messages.slice(-100);
+  const recent = state.messages.filter((message) => message.role !== "command").slice(-100);
   try {
     localStorage.setItem("ghuumi.messages", JSON.stringify(recent));
   } catch {
@@ -257,6 +264,147 @@ function wireCopy() {
   );
 }
 
+function slashCommands() {
+  const commands = state.info?.slash_commands;
+  return Array.isArray(commands) && commands.length ? commands : FALLBACK_COMMANDS;
+}
+
+function addCommandMessage(content) {
+  state.messages.push({ role: "command", content });
+  persist();
+  renderAll();
+}
+
+function clearConversation() {
+  state.messages = [];
+  persist();
+  renderAll();
+}
+
+function handleSlashCommand(content) {
+  if (!content.startsWith("/")) return false;
+  const pieces = content.split(/\s+/);
+  const entered = pieces.shift().toLowerCase();
+  if (entered === "/tool") return false;
+
+  const aliases = { "/?": "/help", "/clear": "/reset" };
+  const name = aliases[entered] || entered;
+  const args = pieces.map((part) => part.toLowerCase());
+  const known = slashCommands().some((command) => command.name === name);
+  const input = $("input");
+  input.value = "";
+  input.style.height = "auto";
+  hideCommandMenu();
+
+  if (!known) {
+    addCommandMessage(
+      `**Unknown command:** \`${entered}\`.\n\nType \`/help\` to list commands.`
+    );
+    return true;
+  }
+
+  if (name === "/help") {
+    if (args.length) {
+      addCommandMessage("**Usage:** `/help`");
+      return true;
+    }
+    const rows = slashCommands().map(
+      (command) => `- \`${command.usage}\` — ${command.description}`
+    );
+    addCommandMessage(`**Commands**\n\n${rows.join("\n")}`);
+    return true;
+  }
+
+  if (name === "/reset") {
+    if (args.length) {
+      addCommandMessage("**Usage:** `/reset`");
+      return true;
+    }
+    clearConversation();
+    return true;
+  }
+
+  if (name === "/yolo") {
+    if (args.length > 1 || (args[0] && !["on", "off", "status"].includes(args[0]))) {
+      addCommandMessage("**Usage:** `/yolo [on|off|status]`");
+      return true;
+    }
+    const choice = args[0] || "toggle";
+    if (choice === "on") state.yolo = true;
+    if (choice === "off") state.yolo = false;
+    if (choice === "toggle") state.yolo = !state.yolo;
+    syncControls();
+    const lead = state.yolo ? "**YOLO is on for this tab.**" : "**YOLO is off for this tab.**";
+    const detail = state.yolo
+      ? "Changing tool calls run without another prompt and use your permissions. " +
+        "This does not enable tools or broaden their allowlist. Use `/yolo off` to restore prompts."
+      : "Every changing tool call will ask for approval.";
+    const toolsOff = state.yolo && !$("enable-tools").checked
+      ? "\n\nTools are still disabled; turn on **Allow tools for this chat** to use them."
+      : "";
+    addCommandMessage(`${lead} ${detail}${toolsOff}`);
+    return true;
+  }
+
+  return false;
+}
+
+function hideCommandMenu() {
+  $("command-menu").classList.add("hidden");
+  $("input").setAttribute("aria-expanded", "false");
+  $("input").removeAttribute("aria-activedescendant");
+  state.commandIndex = -1;
+}
+
+function chooseSlashCommand(index) {
+  const commands = matchingSlashCommands();
+  const command = commands[index];
+  if (!command) return;
+  const input = $("input");
+  input.value = command.name;
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 200) + "px";
+  hideCommandMenu();
+  input.focus();
+}
+
+function matchingSlashCommands() {
+  const value = $("input").value.trimStart();
+  if (!value.startsWith("/") || /\s/.test(value)) return [];
+  const query = value.toLowerCase();
+  return slashCommands().filter((command) => command.name.startsWith(query));
+}
+
+function syncCommandMenu() {
+  const menu = $("command-menu");
+  const commands = matchingSlashCommands();
+  if (!commands.length) {
+    hideCommandMenu();
+    return;
+  }
+  if (state.commandIndex < 0) state.commandIndex = 0;
+  state.commandIndex = Math.min(state.commandIndex, commands.length - 1);
+  menu.replaceChildren();
+  commands.forEach((command, index) => {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.className = "command-option";
+    option.id = `slash-command-${index}`;
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", String(index === state.commandIndex));
+    const name = document.createElement("code");
+    name.textContent = command.usage;
+    const description = document.createElement("span");
+    description.textContent = command.description;
+    option.append(name, description);
+    option.addEventListener("click", () => chooseSlashCommand(index));
+    menu.appendChild(option);
+  });
+  menu.classList.remove("hidden");
+  $("input").setAttribute("aria-expanded", "true");
+  $("input").setAttribute("aria-activedescendant", `slash-command-${state.commandIndex}`);
+}
+
 function clearApproval() {
   state.approval = null;
   $("approval-panel").classList.add("hidden");
@@ -280,11 +428,35 @@ function showApproval(approval) {
   $("approval-summary").textContent = visibleApprovalText(approval.summary);
   $("approval-output").textContent = "";
   $("approval-output").classList.add("hidden");
+  $("approval-warning").textContent =
+    "Approval gives this action your permissions. It may access other folders or the network.";
   $("approve-action").disabled = false;
   $("deny-action").disabled = false;
   $("approve-action").classList.remove("hidden");
   $("deny-action").classList.remove("hidden");
   $("deny-action").focus();
+  scrollToBottom();
+}
+
+function showAutoApproval(approval) {
+  state.approval = {
+    id: "",
+    callId: approval.call_id || "",
+    status: "running",
+    expiresAt: null,
+  };
+  $("approval-panel").classList.remove("hidden");
+  $("approval-panel").dataset.status = "running";
+  $("approval-title").textContent = "Action auto-approved by YOLO";
+  $("approval-state").textContent = "Running without a prompt";
+  $("approval-tool").textContent = visibleApprovalText(approval.tool);
+  $("approval-summary").textContent = visibleApprovalText(approval.summary);
+  $("approval-warning").textContent =
+    "YOLO is on for this tab. Use /yolo off to restore approval prompts for later actions.";
+  $("approval-output").textContent = "";
+  $("approval-output").classList.add("hidden");
+  $("approve-action").classList.add("hidden");
+  $("deny-action").classList.add("hidden");
   scrollToBottom();
 }
 
@@ -376,6 +548,7 @@ async function send() {
   const input = $("input");
   const content = input.value.trim();
   if (!content || state.streaming) return;
+  if (handleSlashCommand(content)) return;
 
   clearApproval();
   input.value = "";
@@ -463,6 +636,7 @@ async function send() {
         messages: payload,
         stream: true,
         enable_tools: $("enable-tools").checked,
+        auto_approve_tools: state.yolo,
         ...requestSettings(),
       }),
       signal: state.controller.signal,
@@ -522,6 +696,10 @@ async function send() {
           const k = evt.ghuumi;
           if (k.event === "approval_required") {
             showApproval(k.approval);
+            continue;
+          }
+          if (k.event === "approval_auto_approved") {
+            showAutoApproval(k.approval);
             continue;
           }
           if (k.event === "approval_status") {
@@ -657,6 +835,15 @@ function profileDefaults() {
 // One function brings every control and label in line with the current state;
 // every event handler just calls it.
 function syncControls() {
+  $("yolo-badge").classList.toggle("hidden", !state.yolo);
+  $("tool-command-status").classList.toggle("hidden", !state.yolo);
+  $("tool-command-status").textContent = state.yolo
+    ? "YOLO is on for this tab. /yolo off restores approval prompts."
+    : "";
+  $("tool-approval-note").textContent = state.yolo
+    ? "YOLO will run loaded changing tools without another prompt."
+    : "Every command, file change and browser action waits for approval.";
+
   const auto = $("auto-sampling").checked;
   for (const id of ["temperature", "top-p", "max-tokens"]) {
     $(id).disabled = auto;
@@ -773,10 +960,35 @@ function init() {
   input.addEventListener("input", () => {
     input.style.height = "auto";
     input.style.height = Math.min(input.scrollHeight, 200) + "px";
+    syncCommandMenu();
   });
 
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+    const menu = $("command-menu");
+    const commands = matchingSlashCommands();
+    if (!menu.classList.contains("hidden") && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      state.commandIndex = (state.commandIndex + step + commands.length) % commands.length;
+      syncCommandMenu();
+      return;
+    }
+    if (!menu.classList.contains("hidden") && (e.key === "Tab" || e.key === "Escape")) {
+      e.preventDefault();
+      if (e.key === "Tab") chooseSlashCommand(state.commandIndex);
+      else hideCommandMenu();
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      const selected = commands[state.commandIndex];
+      if (!menu.classList.contains("hidden") && selected?.name !== input.value.trim()) {
+        e.preventDefault();
+        chooseSlashCommand(state.commandIndex);
+        return;
+      }
+      e.preventDefault();
+      send();
+    }
   });
 
   $("send-btn").addEventListener("click", send);
@@ -808,12 +1020,10 @@ function init() {
   });
 
   $("clear-btn").addEventListener("click", () => {
-    state.messages = [];
-    persist();
-    renderAll();
+    clearConversation();
   });
 
-  for (const id of ["temperature", "max-tokens", "top-p", "thinking-budget", "auto-sampling"]) {
+  for (const id of ["temperature", "max-tokens", "top-p", "thinking-budget", "auto-sampling", "enable-tools"]) {
     $(id).addEventListener("input", syncControls);
   }
   $("think-btn").addEventListener("click", () => {

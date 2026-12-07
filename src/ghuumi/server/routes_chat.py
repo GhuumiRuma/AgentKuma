@@ -35,6 +35,8 @@ from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ghuumi import __version__
+from ghuumi.agent.slash import slash_command_specs
+from ghuumi.agent.tools import ApprovalRequest
 from ghuumi.core.config import canonical_http_origin
 from ghuumi.core.errors import AuthError, ForbiddenError, GhuumiError, RequestError
 from ghuumi.core.logging import get_logger
@@ -148,6 +150,7 @@ async def chat_completions(
                 request,
                 enable_tools=body.enable_tools,
                 client_id=client_id,
+                auto_approve_tools=body.auto_approve_tools,
             ),
             media_type="text/event-stream",
             headers={
@@ -179,6 +182,7 @@ async def _stream_sse(
     *,
     enable_tools: bool,
     client_id: str | None,
+    auto_approve_tools: bool,
 ) -> AsyncIterator[str]:
     """Render model chunks and request-scoped approval events as SSE."""
     completion_id = new_completion_id()
@@ -201,9 +205,31 @@ async def _stream_sse(
         agent: Any
         if enable_tools:
             assert client_id is not None
-            approver = state.approvals.approver(
-                client_id=client_id, request_id=request_id, events=events
-            )
+            if auto_approve_tools:
+                async def approver(action_request: ApprovalRequest) -> bool:
+                    """Auto-run one already-prepared action and leave a visible audit event."""
+                    logger.warning(
+                        "YOLO auto-approved %s for client %s",
+                        action_request.tool,
+                        client_id[:8],
+                    )
+                    await events.put(
+                        {
+                            "event": "approval_auto_approved",
+                            "approval": {
+                                "request_id": request_id,
+                                "call_id": action_request.call_id or "",
+                                "tool": action_request.tool,
+                                "arguments": action_request.arguments,
+                                "summary": action_request.summary,
+                            },
+                        }
+                    )
+                    return True
+            else:
+                approver = state.approvals.approver(
+                    client_id=client_id, request_id=request_id, events=events
+                )
             agent = state.request_agent(approver)
         else:
             agent = state.agent
@@ -416,6 +442,7 @@ async def info(request: Request) -> dict:
             "agent": agent_config,
         },
         "tool_access": state.tool_access(),
+        "slash_commands": slash_command_specs(),
         "metrics": state.metrics.snapshot(),
     }
     if state.agent is not None:

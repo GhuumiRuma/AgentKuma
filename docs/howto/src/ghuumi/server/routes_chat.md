@@ -18,20 +18,23 @@ the separate review workspace; it does not expose catalogue content or keys.
 | `POST` | `/v1/chat/completions` | Yes, when `server.api_key` is set | One chat turn. Body: `ChatCompletionRequest` (`docs\howto\src\ghuumi\server\schemas.md`). Returns a `chat.completion` JSON, or with `"stream": true` an SSE stream of `chat.completion.chunk` frames. | 200, 400, 401, 413, 422, 500, 503 |
 | `POST` | `/v1/approvals/<id>` | Yes, when set | Resolve one prepared, request-bound, client-bound action with `{"approved": true\|false}`. | 200, 401, 403, 422 |
 | `GET` | `/v1/models` | No | `{"object":"list","data":[{"id":<backend.model>,"object":"model","created":<now>,"owned_by":"ghuumi"}]}`; always exactly one model. | 200 |
-| `GET` | `/v1/info` | No | The UI's status panel in one round trip: readiness, registered backends and tools, safe config, metrics, and the effective agent. | 200 |
+| `GET` | `/v1/info` | No | The UI's status panel in one round trip: readiness, registered backends and tools, safe config, slash-command metadata, metrics, and the effective agent. | 200 |
 | `POST` | `/v1/backend` | Yes, when set | Hot-swap the backend or model without restarting. Body: any of `name`, `model`, `device`, `dtype`, `load_in_4bit`, `adapter_path`, `base_url`, `model_path`. Only the `transformers` backend can attach an `adapter_path`; every other backend refuses one with a 503 (see Failure modes). | 200, 400, 401, 422, 503 |
 | `GET` | `/healthz` | No | Liveness and readiness: `HealthResponse` with `status` `ok`, `loading` or `error`. | 200 (`ok`, `loading`), 503 (`error`) |
 | `GET` | `/metrics` | No | In-process counters: `uptime_s`, `requests`, `errors`, `prompt_tokens`, `completion_tokens`, `avg_latency_ms`, `avg_tokens_per_second`. | 200 |
 
 `app.py`, not this file, serves the UI at `/`, `/static/*`, and FastAPI's `/docs` and `/openapi.json`.
 
-**No changes without a person to approve them.** Plain OpenAI-compatible
+**No capability grant from a slash command.** Plain OpenAI-compatible
 requests still use the shared agent without an approver, so project and MCP
 tools are withheld. A web/desktop chat opts in with `enable_tools: true`, a
 cryptographically random `X-Ghuumi-Client` tab token, and `stream: true`. The
 route clones the configured tool agent, pauses each side effect in
 `ApprovalBroker`, and sends the immutable action over SSE. Only that tab can
-resolve it. Evals and custom clients that omit the opt-in stay tool-free.
+resolve it. `/yolo` changes one request's `auto_approve_tools` flag, which
+replaces that wait with an explicit request-scoped callback only after the same
+`Tool.prepare()` has validated and described the action. It cannot enable
+tools, and evals/custom clients that omit the tool opt-in stay tool-free.
 The request must also carry an exact `Origin` that is in the configured trusted
 origin set and whose host matches `Host`. An attacker cannot make a DNS-rebound
 Origin trusted merely by choosing a matching `Host` header.
@@ -88,19 +91,24 @@ data: [DONE]
    body must set `"stream": true` and `"enable_tools": true`, and the request
    must carry its trusted exact `Origin`.
 2. `Tool.prepare()` validates the call and returns an immutable `Action`.
-3. `ApprovalBroker` stores a random ID with the prepared request, request ID,
+3. Normal mode: `ApprovalBroker` stores a random ID with the prepared request, request ID,
    client token and expiry, then emits:
 
    ```json
    {"ghuumi":{"event":"approval_required","approval":{"id":"…","request_id":"…","call_id":"…","tool":"write_file","arguments":{},"summary":"…","expires_at":0}}}
    ```
 
-4. The exact same tab posts only `{"approved": true|false}` to
+4. YOLO mode: the request's auto-approver emits
+   `approval_auto_approved` with the same `tool`, `arguments`, `summary`, call
+   and request IDs, then returns `True`. There is no approval ID to resolve.
+   This branch is used only when the same tool-enabled, trusted browser request
+   carried `auto_approve_tools: true`.
+5. Normal mode: the exact same tab posts only `{"approved": true|false}` to
    `/v1/approvals/<id>`. It cannot alter the prepared action.
-5. Resolution removes the record before releasing the future. Another tab,
+6. Resolution removes the record before releasing the future. Another tab,
    replay, wrong Origin, missing/wrong API key and expiry all fail; the action
    is never prepared again for that ID.
-6. Disconnect, stream cancellation and server shutdown resolve pending actions
+7. Disconnect, stream cancellation and server shutdown resolve pending actions
    as false. Approved actions share `AppState.action_lock`, so one workspace or
    browser cannot be mutated concurrently by multiple requests. If a client
    cancels after approval, the lock stays held while the command/MCP worker
@@ -115,7 +123,8 @@ explicit `server.tool_origins`.
 - A chunk with both fields becomes one frame with both keys.
 - Empty chunks are not forwarded.
 - **Tool traffic has an explicit UI channel.** The route forwards
-  `approval_required`, `approval_status`, `tool_calls`, and `tool_result` in
+  `approval_required`, `approval_auto_approved`, `approval_status`,
+  `tool_calls`, and `tool_result` in
   the top-level `ghuumi` object. Tool outputs remain untrusted: the UI displays
   them with `textContent`, never HTML.
 - **On an error**, the remaining frames are replaced by `data: {"error":{"message","type","hint"}}`, then `data: [DONE]`. The `hint` key is present only for `GhuumiError`s. Errors count in `metrics.errors`.
@@ -162,7 +171,7 @@ The public surface is the HTTP contract above. In Python:
 | `chat_completions` | `async chat_completions(body: ChatCompletionRequest, request: Request)` | `POST /v1/chat/completions`. Returns `ChatCompletionResponse` or a `StreamingResponse` with `Cache-Control: no-cache`, `Connection: keep-alive`, `X-Accel-Buffering: no`. |
 | `_stream_sse` | `async _stream_sse(state: AppState, agent: Any, messages: list, overrides: dict, request: Request) -> AsyncIterator[str]` | Private. Renders `agent.stream()` as SSE text; owns the slot, the stats, metrics recording, error frames and `[DONE]`. |
 | `list_models` | `async list_models(request: Request) -> ModelList` | `GET /v1/models`. |
-| `info` | `async info(request: Request) -> dict` | `GET /v1/info`. Keys: `version`, `ready`, `loading`, `error`, `available_backends` (`BACKENDS.names()`), `available_tools` (`TOOLS.names()`), `config` (`backend` without `api_key`; `generation`; `thinking_mode` with `None` values kept; `agent`), `metrics`, and `agent` (`ChatAgent.describe()`, only once loaded). The `server` section is never included. |
+| `info` | `async info(request: Request) -> dict` | `GET /v1/info`. Keys: `version`, `ready`, `loading`, `error`, `available_backends` (`BACKENDS.names()`), `available_tools` (`TOOLS.names()`), `config` (`backend` without `api_key`; `generation`; `thinking_mode` with `None` values kept; `agent`), `tool_access`, `slash_commands`, `metrics`, and `agent` (`ChatAgent.describe()`, only once loaded). The `server` section is never included. |
 | `swap_backend` | `async swap_backend(payload: dict, request: Request) -> dict` | `POST /v1/backend`. Keeps allowed keys with non-`None` values, logs `swapping backend: ...`, awaits `AppState.swap_backend(**overrides)`, then returns `{"ok": true, "backend": <backend config without api_key>}`. |
 | `healthz` | `async healthz(request: Request) -> JSONResponse` | `GET /healthz`. `backend` and `model` are the configured values, so they are available while loading. |
 | `metrics` | `async metrics(request: Request) -> dict` | `GET /metrics`: `state.metrics.snapshot()`. |

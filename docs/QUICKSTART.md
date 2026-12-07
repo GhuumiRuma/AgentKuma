@@ -222,7 +222,10 @@ ghuumi chat -c qwen36 -q "What is grouped-query attention?"   # one question, th
 ghuumi chat -c qwen36 --think -q "How many primes are below 100?"   # reason first
 ```
 
-`/reset` clears history, `/exit` quits.
+`/help` lists the interactive commands, `/reset` clears history, and `/exit`
+quits. `/yolo` toggles session-only auto-approval for already-enabled tools;
+`/yolo off` restores the configured approval policy. It never enables tools or
+widens the workspace.
 
 ---
 

@@ -19,8 +19,9 @@ This file defines the **published** HTTP contract, separately from the internal 
 - a `ChatResult` becomes an OpenAI `chat.completion` body (`from_result()`);
 - `sse_chunk()` builds each `chat.completion.chunk` event.
 - `enable_tools` is a Ghuumi-only opt-in for streaming requests that can
-  receive approval events; `ApprovalDecision` validates the final
-  `{approved: bool}` reply.
+  receive approval events; `auto_approve_tools` is a separate, session-scoped
+  UI field that replaces the wait only after the action is prepared.
+  `ApprovalDecision` validates the final `{approved: bool}` reply.
 
 v0.2 adds:
 
@@ -67,7 +68,7 @@ Only the on/off decision is taken from `chat_template_kwargs`; its other keys ar
 |---|---|---|
 | `ChatMessageIn` | `ChatMessageIn(role: Literal["system", "user", "assistant", "tool"], content: str \| None = "", name: str \| None = None, tool_call_id: str \| None = None)` | One inbound message; `extra="ignore"`. |
 | `ChatMessageIn.to_domain` | `to_domain(self) -> Message` | `Message(role=Role(role), content=content or "", name=..., tool_call_id=...)`. Never sets `reasoning`. |
-| `ChatCompletionRequest` | `ChatCompletionRequest(..., stream: bool = False, enable_tools: bool = False, ...)` | `POST /v1/chat/completions` body; `extra="ignore"`. `enable_tools` is accepted but does nothing on a plain request. A tool-enabled request must stream and carry `X-Ghuumi-Client`; the route enforces the identity and same-origin constraints. |
+| `ChatCompletionRequest` | `ChatCompletionRequest(..., stream: bool = False, enable_tools: bool = False, auto_approve_tools: bool = False, ...)` | `POST /v1/chat/completions` body; `extra="ignore"`. `enable_tools` is accepted but does nothing on a plain request. A tool-enabled request must stream and carry `X-Ghuumi-Client`; the route enforces the identity and same-origin constraints. `auto_approve_tools` is ignored unless `enable_tools` is true and never grants tools by itself. |
 | `ChatCompletionRequest.resolved_thinking` | `resolved_thinking(self) -> bool \| None` | `thinking`, then `chat_template_kwargs["enable_thinking"]`, then `reasoning_effort`, then `None`. |
 | `ChatCompletionRequest.generation_overrides` | `generation_overrides(self) -> dict[str, Any]` | Keys `max_tokens` (`max_tokens or max_completion_tokens`), `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`, `stop` (a `str` becomes `[str]`), `seed`, `thinking` (`resolved_thinking()`), `thinking_budget`. |
 | `ChatCompletionRequest.to_domain` | `to_domain(self) -> list[Message]` | Converts every message. |
@@ -151,7 +152,10 @@ A real transcript captured from the server is in `docs\howto\src\ghuumi\server\r
 2. Throw on `evt.error`.
 3. For `evt.ghuumi.event == "approval_required"`, show the server's immutable
    summary and POST `{approved}` to the one-use ID with the same client token.
-4. Handle `approval_status` and `tool_result` states.
+   If `/yolo` is active, the request instead carries
+   `"auto_approve_tools": true` and the stream reports
+   `approval_auto_approved` with the same immutable action data.
+4. Handle `approval_status`, `approval_auto_approved` and `tool_result` states.
 5. Append `delta.reasoning_content` to the thought panel and `delta.content` to the answer.
 6. Record `finish_reason` and timing fields.
 
