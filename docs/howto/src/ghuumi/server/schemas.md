@@ -21,6 +21,11 @@ This file defines the **published** HTTP contract, separately from the internal 
 - `enable_tools` is a Ghuumi-only opt-in for streaming requests that can
   receive approval events; `ApprovalDecision` validates the final
   `{approved: bool}` reply.
+- `ChatReferenceIn` validates file/issue/pull attachments; a chat request accepts
+  at most 12 in `references`.
+- `WorkspaceSelectionIn`, `WorkspaceWriteIn` and `InlineCompletionIn` define the
+  interactive integration routes. The completion request requires a prefix or
+  file path and caps generation at 512 tokens.
 
 v0.2 adds:
 

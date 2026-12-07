@@ -34,6 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from ghuumi import __version__
 from ghuumi.agent.chat import ChatAgent
 from ghuumi.agent.tools import WORKSPACE_TOOLS, ApprovalRequest, Approver
+from ghuumi.agent.workspace import Workspace, WorkspaceRegistry
 from ghuumi.backends.base import Backend
 from ghuumi.core.config import (
     REPO_ROOT,
@@ -268,6 +269,7 @@ class AppState:
         self.semaphore = asyncio.Semaphore(config.server.max_concurrent_requests)
         self.action_lock = asyncio.Lock()
         self.approvals = ApprovalBroker(config.server.approval_timeout_s)
+        self.workspaces = WorkspaceRegistry(config.agent.workspace)
         self.load_error: str | None = None
         self._load_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
@@ -340,7 +342,9 @@ class AppState:
             or self.config.agent.mcp_servers
         )
 
-    def request_agent(self, approver: Approver) -> ChatAgent:
+    def request_agent(
+        self, approver: Approver, *, workspace: Workspace | None = None
+    ) -> ChatAgent:
         """Return an isolated agent whose approver belongs to one HTTP request."""
         if self.tool_agent is None:
             raise ConfigError(
@@ -357,6 +361,7 @@ class AppState:
             approver,
             action_lock=self.action_lock,
             force_approval_names=mcp_tools,
+            workspace=workspace,
         )
 
     def tool_access(self) -> dict[str, Any]:
@@ -535,9 +540,11 @@ def create_app(config: GhuumiConfig | None = None) -> FastAPI:
 
     from ghuumi.server.routes_chat import router as chat_router
     from ghuumi.server.routes_education import router as education_router
+    from ghuumi.server.routes_integrations import router as integrations_router
 
     app.include_router(chat_router)
     app.include_router(education_router)
+    app.include_router(integrations_router)
 
     if config.academic.enabled:
         from threading import BoundedSemaphore

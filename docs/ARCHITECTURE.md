@@ -283,17 +283,28 @@ Having both is the point: one file to learn from, one file to work with.
 
 **The problem.** To build an app, a website or a game, a model has to write several files, run the build and the tests, read the failures and fix them. Printing code in the chat leaves all of that to you. But a model that can write files and run programs can also do damage, by mistake or because a file it read told it to.
 
-**What we did.** `ghuumi chat --workspace DIR` turns on five tools: `list_files`, `read_file`, `write_file` and `edit_file` (`agent/workspace.py`), and `run_command` (`agent/commands.py`). `ChatAgent` runs the loop. The tool declarations go with each request. `llamacpp_server` and `openai_compat` return the model's calls, `echo` scripts calls for tests, and the other backends refuse tools. The agent runs each call and sends the result back, for at most `agent.max_tool_iterations` rounds per message.
+**What we did.** `--workspace DIR` turns on the file, command, scaffold, Git and
+GitHub tools (`agent/workspace.py`, `agent/commands.py`,
+`agent/repository.py`). `ChatAgent` runs the loop. The tool declarations go with
+each request. `llamacpp_server` and `openai_compat` return the model's calls,
+`echo` scripts calls for tests, and the other backends refuse tools. The agent
+runs each call and sends the result back, for at most
+`agent.max_tool_iterations` rounds per message.
 
 - **A call does nothing by itself.** A tool that would change something first returns an `Action`: the path and a unified diff, or the exact command line, its folder and its time limit. `ToolBelt` shows it to an approver and applies it only on yes. Listing and reading need no approval.
-- **No approver, no such tools.** Only the terminal can ask. The server, the web UI, `eval` and `bench` build `ChatAgent` without an approver, so it withholds every tool that changes something or uses the project folder.
+- **No approver, no such tools.** Terminal, web and desktop supply a request-local
+  approver. Plain server API calls, `eval` and `bench` do not, so every tool that
+  changes something or uses the project folder is withheld there.
 - **One folder.** Every path must be provably inside the folder. `..`, absolute paths, other drives and UNC paths, links and junctions, alternate data streams, device names and `.git` are refused.
 - **No shell.** A command is an argv list for a program named in `agent.workspace.allowed_commands`, and shells and launchers are refused when the config loads. It runs with a reduced environment, so API keys stay out. At its time limit, everything it started is stopped, even programs that detached themselves: on Windows it runs in a Job Object from its first instruction (as in Decision 13), and on Linux its process group is killed and then Ghuumi, a child subreaper, kills what is left. If that cannot be set up, the command is not run. macOS and BSD stop only the process group, and the approval prompt says so.
 - **Results are data.** Before the model reads a result, its chat control tokens are escaped (`agent/untrusted.py`): llama-server would otherwise read `<|im_end|>` and `<|im_start|>system` in a file as a real turn. Only what the model reads changes, never the files.
 
 **What it is not.** The folder confines the file tools, not the programs. An approved `python` or `npm` command runs with your permissions and can do anything they can. File contents and command output are untrusted text, so read each request before you answer `y`. For code you do not trust, use a container or a VM.
 
-**Why only the terminal.** Approval over HTTP needs its own protocol, timeouts and UI. Withholding the tools there is the smaller change and the safe default, and an approval round-trip can be added later without touching the tools.
+**Why approval is request-local.** Terminal chat asks in place. The server uses
+SSE to show an immutable prepared action, a random tab token and a one-use
+expiry-bound approval endpoint. The shared `ChatAgent` never receives one
+client's approver, so browser approvals and actions cannot leak between requests.
 
 ---
 
@@ -304,7 +315,6 @@ Having both is the point: one file to learn from, one file to work with.
 | A database | The agent is stateless. Adding persistence would undo the property that makes scaling trivial. |
 | User accounts / multi-tenancy | This is a local-first tool. Bearer-token auth exists for when you bind beyond localhost. |
 | A vector store | Documentation retrieval is keyword search (BM25) in one SQLite file per documentation set (`agent/doc_index.py`), so no embedding model competes with the LLM for the GPU. Embeddings can join it in `find_passages`, and retrieval over history is a `MemoryPolicy`; both plug in without core changes. |
-| Tool approval over HTTP | Only `ghuumi chat` can ask you before a change or a command, so the server and the web UI never offer those tools (Decision 15). |
 | A JS framework | See Decision 10. |
 | Prometheus / OpenTelemetry | `Metrics` is ~30 lines with the same call sites. Swap it when you need it. |
 | A sandbox built into Ghuumi | Running model-written code locally stops accidents, not attackers. Real isolation is a container (`--sandbox docker`) or a VM, and Ghuumi should not pretend to be one. The project folder confines the file tools; commands you approve run with your permissions. |

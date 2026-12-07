@@ -22,11 +22,18 @@
 4. `app.state.ghuumi = AppState(config)`.
 5. CORS middleware.
 6. The `GhuumiError` exception handler.
-7. The router from `src\ghuumi\server\routes_chat.py`, then the open `GET /v1/education` router ([`routes_education.md`](routes_education.md)).
+7. The router from `src\ghuumi\server\routes_chat.py`, the interactive
+   workspace/GitHub/completion router
+   ([`routes_integrations.md`](routes_integrations.md)), then the open
+   `GET /v1/education` router ([`routes_education.md`](routes_education.md)).
 8. If `academic.enabled` is true: create the persistent source catalogue, a two-slot network semaphore, and register the authenticated `/v1/academic` router.
 9. If `server.serve_ui` is true and `UI_DIR` exists: mount the static UI.
 
 `run(config)` serves that app with uvicorn; `ghuumi serve` calls it.
+
+`AppState` also owns a `WorkspaceRegistry`. It exposes only the configured
+`--workspace` root and safe nested repositories, and rebinding one browser tab
+does not change the shared tool-agent template or another request.
 
 When enabled, `/academic` serves the separate review workspace. The lifespan also
 starts optional periodic editorial checks and stops/joins their worker before

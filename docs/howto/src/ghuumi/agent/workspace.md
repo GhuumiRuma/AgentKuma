@@ -18,6 +18,13 @@ This file defines `Workspace`, one project folder, and the four file tools that 
 
 `ghuumi chat --workspace DIR` turns them on, together with `run_command` ([commands.md](commands.md)). They register lazily in `src\ghuumi\agent\tools.py`, so they are imported only when enabled.
 
+The web integration adds `Workspace.search_files()` for the `@ Add context`
+picker and `WorkspaceRegistry` for per-browser workspace selection. The registry
+keeps the configured folder as a security root, discovers nested Git repositories
+without following links, and gives each one an opaque ID. A request-local tool
+belt is rebound to the selected `Workspace`; the shared base belt is never
+mutated. Search skips `.git`, hidden tool-state folders and generated folders.
+
 The two tools that change files do nothing when the model calls them. `prepare()` checks the arguments and returns an `Action` whose summary is a unified diff. `ToolBelt` shows that summary to the approver, and runs `Action.apply` only if the answer is yes.
 
 ## Why it exists
@@ -70,6 +77,8 @@ The config, in `src\ghuumi\core\config.py`, `WorkspaceConfig` (under `agent.work
 | `max_file_bytes` | `262144` | Largest file read or written (1 KB – 8 MB). |
 | `max_output_chars` | `16000` | Most characters one tool call returns to the model (1,000 – 200,000). |
 | `max_list_entries` | `500` | Most entries per `list_files` call (10 – 10,000). |
+| `discovery_depth` | `4` | Deepest nested Git-repository discovery level (1 – 8). |
+| `max_discovered_workspaces` | `100` | Maximum safe choices returned to one UI (1 – 1,000). |
 
 `allowed_commands` and `command_timeout_s` belong to `run_command`; see [commands.md](commands.md).
 

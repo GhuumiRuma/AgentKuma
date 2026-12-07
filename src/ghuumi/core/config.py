@@ -234,6 +234,10 @@ class WorkspaceConfig(_Base):
     max_output_chars: int = Field(default=16_000, ge=1_000, le=200_000)
     max_file_bytes: int = Field(default=262_144, ge=1_024, le=8_388_608)
     max_list_entries: int = Field(default=500, ge=10, le=10_000)
+    # The web client may switch among the configured root and Git repositories
+    # found beneath it. Discovery never leaves this explicitly trusted folder.
+    discovery_depth: int = Field(default=4, ge=1, le=8)
+    max_discovered_workspaces: int = Field(default=100, ge=1, le=1_000)
 
     @field_validator("allowed_commands")
     @classmethod

@@ -25,6 +25,13 @@ the separate review workspace; it does not expose catalogue content or keys.
 
 `app.py`, not this file, serves the UI at `/`, `/static/*`, and FastAPI's `/docs` and `/openapi.json`.
 
+`ChatCompletionRequest.references` is the integration bridge: after same-origin
+client validation, the route resolves selected-workspace files or GitHub items
+through `build_reference_context()` and appends that neutralized block to the
+latest user message. References remain user data, never privileged system
+instructions. Tool-enabled requests additionally clone the tool agent with that
+tab's selected workspace.
+
 **No changes without a person to approve them.** Plain OpenAI-compatible
 requests still use the shared agent without an approver, so project and MCP
 tools are withheld. A web/desktop chat opts in with `enable_tools: true`, a

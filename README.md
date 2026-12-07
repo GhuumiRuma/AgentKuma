@@ -18,6 +18,9 @@ Ghuumi is a complete, running LLM system you own end to end:
 - **Train** — LoRA/QLoRA fine-tuning on a single consumer GPU, plus a from-scratch transformer trainer that scales to multi-GPU.
 - **Measure** — public benchmarks (`ghuumi bench`) with confidence intervals and significance tests, plus a fast eval harness, so "is it better?" has a number attached.
 - **Extend** — a plugin registry for backends, tools and benchmarks; new capabilities are additive, never surgical.
+- **Integrate** — approval-gated Git and GitHub tooling through your existing `gh`
+  login, safe multi-repository workspace selection, file/issue/PR references,
+  inline code continuations, code-block apply reviews, and named browser-local chats.
 - **Code and learn** — opt-in `coder` guidance for cross-platform development, Playwright,
   Windows CLI and APIs; `ghuumi learn` imports reviewed local references, or indexes whole
   documentation folders such as the Godot, Rust or React docs so that each answer draws on
@@ -71,7 +74,7 @@ Full walkthrough with troubleshooting: [`docs/QUICKSTART.md`](docs/QUICKSTART.md
 
 | Command | What it does |
 |---|---|
-| `ghuumi serve` | Web UI + OpenAI-compatible API; add `--workspace DIR` for approved project tools |
+| `ghuumi serve` | Web UI + OpenAI-compatible API; add `--workspace DIR` for approved project, Git and GitHub tools |
 | `ghuumi app` | Ghuumi as a desktop app: the chat in its own window, with the same approval flow as the web UI and the model stopped when you close it. `ghuumi app -c qwen36 --install` adds **Ghuumi** and **Ghuumi (gaming)** icons ([how](docs/howto/src/ghuumi/desktop.md)) |
 | `ghuumi chat` | Terminal REPL, no server in between. `--workspace DIR` lets it create and edit files and run builds and tests in that folder, with your yes for each change and command |
 | `ghuumi info` | Versions, GPU, which optional components are installed |
@@ -137,6 +140,13 @@ The server and desktop reuse a request-scoped approval flow: each side-effecting
 call is paused in the stream until the same browser tab approves the exact prepared
 action. Ordinary OpenAI-compatible requests stay tool-free unless they explicitly
 opt in to the streamed approval protocol.
+
+The same workspace enables bounded `git status`, `git diff` and history tools plus
+GitHub repository, issue and pull-request tools backed by your already-authenticated
+`gh` CLI. Ghuumi never stores a GitHub token. The web UI can switch only among Git
+repositories discovered under that configured root, attach files/issues/PRs as
+untrusted context, request inline continuations, apply generated code through the
+same diff approval flow, and maintain named/exportable chats in browser storage.
 
 ### Shell commands and Playwright
 
@@ -323,7 +333,7 @@ scripts/       setup.ps1 (install), verify.ps1 (layered self-check),
                get-llama-server.ps1 (inference engine), check_graders.py (grader proof),
                overnight.ps1 (frees the GPU and runs a long job while you sleep)
 docs/howto/    a page for every source file
-tests/         pytest suite (1505 tests), runs with no GPU in under a minute
+tests/         pytest suite (1515 tests), runs with no GPU in under a minute
 ```
 
 ## Requirements

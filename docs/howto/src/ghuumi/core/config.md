@@ -49,6 +49,9 @@ v0.2 adds:
 - `backend.models_dir`, the GGUF download/cache directory. It defaults to `default_models_dir()`.
 - The `thinking_mode` section (`ThinkingModeConfig`), a sampling preset applied only when thinking is on.
 - New `generation` fields, defined on `GenerationParams` in `src\ghuumi\core\types.py`: `min_p`, `presence_penalty`, `thinking`, `thinking_budget`.
+- `agent.workspace.discovery_depth` (default 4) and
+  `max_discovered_workspaces` (default 100) bound browser discovery beneath
+  `--workspace`; they never authorize another root.
 
 ## Why it exists
 

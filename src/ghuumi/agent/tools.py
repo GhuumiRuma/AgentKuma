@@ -56,7 +56,7 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from ghuumi.core.errors import ConfigError, ToolError
 from ghuumi.core.logging import get_logger
@@ -70,7 +70,24 @@ logger = get_logger(__name__)
 T = TypeVar("T")
 
 #: What `chat`, `serve` and `app` add for ``--workspace DIR``.
-WORKSPACE_TOOLS = ("list_files", "read_file", "write_file", "edit_file", "run_command", "scaffold_app")
+WORKSPACE_TOOLS = (
+    "list_files",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "run_command",
+    "scaffold_app",
+    "git_status",
+    "git_diff",
+    "git_log",
+    "github_repository",
+    "github_issues",
+    "github_pull_requests",
+    "github_issue_create",
+    "github_issue_comment",
+    "github_pull_request_create",
+    "github_pull_request_comment",
+)
 
 
 @dataclass
@@ -281,6 +298,7 @@ class ToolBelt:
         *,
         action_lock: asyncio.Lock | None = None,
         force_approval_names: Sequence[str] = (),
+        workspace: Workspace | None = None,
     ) -> ToolBelt:
         """Return a request-local belt over the same tools and MCP connections."""
         clone = object.__new__(type(self))
@@ -288,6 +306,15 @@ class ToolBelt:
         clone.approver = approver
         clone.action_lock = action_lock
         clone.force_approval_names = frozenset(force_approval_names)
+        if workspace is not None and self.workspace is not None:
+            clone.workspace = workspace
+            clone.tools = {}
+            for name, tool in self.tools.items():
+                if tool.needs_workspace:
+                    constructor = cast(Callable[[Any], Tool], type(tool))
+                    clone.tools[name] = constructor(workspace)
+                else:
+                    clone.tools[name] = tool
         return clone
 
     def close(self) -> None:
@@ -363,3 +390,19 @@ TOOLS.register_lazy("edit_file", "ghuumi.agent.workspace:EditFileTool")
 TOOLS.register_lazy("run_command", "ghuumi.agent.commands:RunCommandTool")
 TOOLS.register_lazy("run_shell", "ghuumi.agent.commands:RunShellTool")
 TOOLS.register_lazy("scaffold_app", "ghuumi.agent.apps:ScaffoldAppTool")
+TOOLS.register_lazy("git_status", "ghuumi.agent.repository:GitStatusTool")
+TOOLS.register_lazy("git_diff", "ghuumi.agent.repository:GitDiffTool")
+TOOLS.register_lazy("git_log", "ghuumi.agent.repository:GitLogTool")
+TOOLS.register_lazy("github_repository", "ghuumi.agent.repository:GithubRepositoryTool")
+TOOLS.register_lazy("github_issues", "ghuumi.agent.repository:GithubIssuesTool")
+TOOLS.register_lazy("github_pull_requests", "ghuumi.agent.repository:GithubPullRequestsTool")
+TOOLS.register_lazy("github_issue_create", "ghuumi.agent.repository:GithubIssueCreateTool")
+TOOLS.register_lazy("github_issue_comment", "ghuumi.agent.repository:GithubIssueCommentTool")
+TOOLS.register_lazy(
+    "github_pull_request_create",
+    "ghuumi.agent.repository:GithubPullRequestCreateTool",
+)
+TOOLS.register_lazy(
+    "github_pull_request_comment",
+    "ghuumi.agent.repository:GithubPullRequestCommentTool",
+)

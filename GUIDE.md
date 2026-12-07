@@ -199,7 +199,18 @@ ghuumi chat -c qwen36 --workspace C:\projects\snake
 
 Then ask for what you want: "Make a snake game as one HTML file, with a Node test for the game logic, and run the test." In that folder the model can list, read, create and edit files, and run `python`, `node`, `npm`, `npx` and `dotnet`, never a shell. Before each change it shows you the diff, and before each command the exact command line. Nothing happens until you answer `y`; listing and reading need no answer.
 
-Paths outside the folder are refused. Commands you approve run with your permissions, so read each one before you say yes. The server and the web UI never offer these tools, because they cannot ask. Details: [`docs/howto/src/ghuumi/cli.md`](docs/howto/src/ghuumi/cli.md#let-it-work-in-a-project-folder-ghuumi-chat---workspace).
+Paths outside the folder are refused. Commands you approve run with your permissions,
+so read each one before you say yes. `ghuumi serve` and `ghuumi app` expose the same
+tools through a request-scoped browser approval card; ordinary OpenAI-compatible API
+requests remain tool-free unless they explicitly opt in to that streamed protocol.
+
+With a configured workspace, the web UI also discovers Git repositories beneath the
+folder, shows branch/dirty status, attaches files and GitHub issues or pull requests,
+offers opt-in inline code continuation, and can apply a generated fenced block after
+showing its exact diff. GitHub reads and writes use your existing `gh` login; Ghuumi
+does not persist a token. Details:
+[`docs/howto/src/ghuumi/agent/repository.md`](docs/howto/src/ghuumi/agent/repository.md)
+and [`docs/howto/src/ghuumi/server/routes_integrations.md`](docs/howto/src/ghuumi/server/routes_integrations.md).
 
 ### Point another tool at it
 
