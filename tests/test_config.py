@@ -3,10 +3,12 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from ghuumi.core.config import (
     CONFIG_DIR,
     GhuumiConfig,
+    WorkspaceConfig,
     config_file,
     deep_merge,
     env_overrides,
@@ -25,6 +27,15 @@ class TestConfigDefaults:
         assert cfg.agent.memory_policy == "sliding_window"
         assert cfg.server.host == "127.0.0.1"
         assert cfg.telemetry.metrics_enabled is True
+
+    def test_shells_are_a_separate_normalized_opt_in(self) -> None:
+        cfg = WorkspaceConfig(
+            allowed_commands=["python"],
+            allowed_shells=["PowerShell.EXE", "pwsh", "CMD.EXE", "powershell"],
+        )
+        assert cfg.allowed_shells == ["powershell", "pwsh", "cmd"]
+        with pytest.raises(ValidationError, match="not a supported shell"):
+            WorkspaceConfig(allowed_shells=["bash"])
 
     def test_yaml_profiles_load_for_every_profile(self) -> None:
         profiles = list_profiles()

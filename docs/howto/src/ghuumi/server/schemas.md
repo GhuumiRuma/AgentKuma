@@ -18,6 +18,9 @@ This file defines the **published** HTTP contract, separately from the internal 
 - request fields become generation overrides (`generation_overrides()`);
 - a `ChatResult` becomes an OpenAI `chat.completion` body (`from_result()`);
 - `sse_chunk()` builds each `chat.completion.chunk` event.
+- `enable_tools` is a Ghuumi-only opt-in for streaming requests that can
+  receive approval events; `ApprovalDecision` validates the final
+  `{approved: bool}` reply.
 
 v0.2 adds:
 
@@ -64,7 +67,7 @@ Only the on/off decision is taken from `chat_template_kwargs`; its other keys ar
 |---|---|---|
 | `ChatMessageIn` | `ChatMessageIn(role: Literal["system", "user", "assistant", "tool"], content: str \| None = "", name: str \| None = None, tool_call_id: str \| None = None)` | One inbound message; `extra="ignore"`. |
 | `ChatMessageIn.to_domain` | `to_domain(self) -> Message` | `Message(role=Role(role), content=content or "", name=..., tool_call_id=...)`. Never sets `reasoning`. |
-| `ChatCompletionRequest` | `ChatCompletionRequest(model: str \| None = None, messages: list[ChatMessageIn], stream: bool = False, max_tokens: int \| None = None, max_completion_tokens: int \| None = None, temperature: float \| None = None, top_p: float \| None = None, top_k: int \| None = None, min_p: float \| None = None, presence_penalty: float \| None = None, repetition_penalty: float \| None = None, stop: list[str] \| str \| None = None, seed: int \| None = None, thinking: bool \| None = None, thinking_budget: int \| None = None, chat_template_kwargs: dict[str, Any] \| None = None, reasoning_effort: str \| None = None)` | `POST /v1/chat/completions` body; `extra="ignore"`. Bounds: `max_tokens` and `max_completion_tokens` ≥ 1 (**no upper bound**), `temperature` 0–2, `top_p` 0–1, `top_k` ≥ 0, `min_p` 0–1, `presence_penalty` −2–2, `repetition_penalty` 0.5–2, `thinking_budget` ≥ 0. `model` is accepted and ignored: the server answers with whatever is loaded. |
+| `ChatCompletionRequest` | `ChatCompletionRequest(..., stream: bool = False, enable_tools: bool = False, ...)` | `POST /v1/chat/completions` body; `extra="ignore"`. `enable_tools` is accepted but does nothing on a plain request. A tool-enabled request must stream and carry `X-Ghuumi-Client`; the route enforces the identity and same-origin constraints. |
 | `ChatCompletionRequest.resolved_thinking` | `resolved_thinking(self) -> bool \| None` | `thinking`, then `chat_template_kwargs["enable_thinking"]`, then `reasoning_effort`, then `None`. |
 | `ChatCompletionRequest.generation_overrides` | `generation_overrides(self) -> dict[str, Any]` | Keys `max_tokens` (`max_tokens or max_completion_tokens`), `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`, `stop` (a `str` becomes `[str]`), `seed`, `thinking` (`resolved_thinking()`), `thinking_budget`. |
 | `ChatCompletionRequest.to_domain` | `to_domain(self) -> list[Message]` | Converts every message. |
@@ -77,6 +80,7 @@ Only the on/off decision is taken from `chat_template_kwargs`; its other keys ar
 | `ModelCard` | `ModelCard(id: str, object: str = "model", created: int = <now>, owned_by: str = "ghuumi")` | One `/v1/models` entry. |
 | `ModelList` | `ModelList(object: str = "list", data: list[ModelCard])` | `/v1/models` body. |
 | `HealthResponse` | `HealthResponse(status: Literal["ok", "loading", "error"], version: str, backend: str, model: str, loaded: bool, detail: str \| None = None)` | `/healthz` body. |
+| `ApprovalDecision` | `ApprovalDecision(approved: bool)` | `POST /v1/approvals/<id>` body. The action summary and arguments cannot be changed by the approval request. |
 | `ErrorBody` / `ErrorResponse` | `ErrorBody(message: str, type: str, hint: str \| None = None)`; `ErrorResponse(error: ErrorBody)` | Documents the error shape. Not referenced by the server: `app.py`'s handler builds the same dict directly. |
 
 ## How to use it
@@ -145,9 +149,11 @@ A real transcript captured from the server is in `docs\howto\src\ghuumi\server\r
 
 1. Skip `[DONE]`.
 2. Throw on `evt.error`.
-3. Append `delta.reasoning_content` to the thought panel and `delta.content` to the answer.
-4. Record `finish_reason`.
-5. Read the timings from `evt.ghuumi`, including `thinking_ms`.
+3. For `evt.ghuumi.event == "approval_required"`, show the server's immutable
+   summary and POST `{approved}` to the one-use ID with the same client token.
+4. Handle `approval_status` and `tool_result` states.
+5. Append `delta.reasoning_content` to the thought panel and `delta.content` to the answer.
+6. Record `finish_reason` and timing fields.
 
 ## How to extend it
 

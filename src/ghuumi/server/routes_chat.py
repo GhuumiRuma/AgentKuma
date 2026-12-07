@@ -3,6 +3,7 @@
 Endpoints
 ---------
 ``POST /v1/chat/completions``  generation, streaming or not
+``POST /v1/approvals/{id}``     one client-bound, single-use tool decision
 ``GET  /v1/models``            what is loaded
 ``GET  /v1/info``              full effective configuration (UI status panel)
 ``POST /v1/backend``           hot-swap model/backend at runtime
@@ -21,20 +22,25 @@ connection for no gain.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import re
+import secrets
 import time
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ghuumi import __version__
-from ghuumi.core.errors import AuthError, GhuumiError, RequestError
+from ghuumi.core.errors import AuthError, ForbiddenError, GhuumiError, RequestError
 from ghuumi.core.logging import get_logger
 from ghuumi.core.registry import BACKENDS, TOOLS
 from ghuumi.server.app import AppState
 from ghuumi.server.schemas import (
+    ApprovalDecision,
     ChatCompletionRequest,
     ChatCompletionResponse,
     HealthResponse,
@@ -46,6 +52,7 @@ from ghuumi.server.schemas import (
 
 logger = get_logger(__name__)
 router = APIRouter()
+_CLIENT_ID = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 
 
 def get_state(request: Request) -> AppState:
@@ -65,8 +72,28 @@ async def require_auth(
     if not expected:
         return
     supplied = (authorization or "").removeprefix("Bearer ").strip()
-    if supplied != expected:
+    if not secrets.compare_digest(supplied, expected):
         raise AuthError("Invalid or missing API key.", hint="Send 'Authorization: Bearer <key>'.")
+
+
+def require_tool_client(client_id: str | None, request: Request) -> str:
+    """Validate the random tab token and refuse cross-origin browser requests."""
+    if client_id is None or _CLIENT_ID.fullmatch(client_id) is None:
+        raise RequestError(
+            "Tool-enabled chat needs a valid X-Ghuumi-Client header.",
+            hint="Generate a cryptographically random token for this browser tab.",
+        )
+    origin = request.headers.get("origin")
+    if origin:
+        parsed = urlsplit(origin)
+        expected_host = request.headers.get("host", "")
+        if (
+            parsed.scheme not in {"http", "https"}
+            or parsed.netloc.lower() != expected_host.lower()
+            or parsed.path not in {"", "/"}
+        ):
+            raise ForbiddenError("Cross-origin tool approval is not allowed.")
+    return client_id
 
 
 # ---------------------------------------------------------------------------
@@ -75,7 +102,11 @@ async def require_auth(
 
 
 @router.post("/v1/chat/completions", dependencies=[Depends(require_auth)])
-async def chat_completions(body: ChatCompletionRequest, request: Request):
+async def chat_completions(
+    body: ChatCompletionRequest,
+    request: Request,
+    x_ghuumi_client: str | None = Header(default=None, alias="X-Ghuumi-Client"),
+):
     state = get_state(request)
     agent = await state.ensure_ready()
 
@@ -84,10 +115,32 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
 
     overrides = body.generation_overrides()
     messages = body.to_domain()
+    client_id = None
+    if body.enable_tools:
+        if not body.stream:
+            raise RequestError(
+                "Tool-enabled chat requires streaming so approval events can be displayed.",
+                hint='Send "stream": true and handle ghuumi approval events.',
+            )
+        client_id = require_tool_client(x_ghuumi_client, request)
+        if not state.tool_access()["available"]:
+            raise RequestError(
+                "This server has no approved workspace tools.",
+                hint=(
+                    "Restart with --workspace DIR, and add --mcp-file or --shell when needed."
+                ),
+            )
 
     if body.stream:
         return StreamingResponse(
-            _stream_sse(state, agent, messages, overrides, request),
+            _stream_sse(
+                state,
+                messages,
+                overrides,
+                request,
+                enable_tools=body.enable_tools,
+                client_id=client_id,
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -112,12 +165,14 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
 
 async def _stream_sse(
     state: AppState,
-    agent: Any,
     messages: list,
     overrides: dict,
     request: Request,
+    *,
+    enable_tools: bool,
+    client_id: str | None,
 ) -> AsyncIterator[str]:
-    """Render the agent's stream as Server-Sent Events."""
+    """Render model chunks and request-scoped approval events as SSE."""
     completion_id = new_completion_id()
     model = state.config.backend.model
     started = time.perf_counter()
@@ -127,23 +182,68 @@ async def _stream_sse(
     reasoning_started: float | None = None
     answer_started: float | None = None
     usage = None
+    request_id = secrets.token_urlsafe(18)
+    events: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
+    drive_task: asyncio.Task | None = None
 
     def frame(payload: dict) -> str:
         return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
 
     try:
+        agent: Any
+        if enable_tools:
+            assert client_id is not None
+            approver = state.approvals.approver(
+                client_id=client_id, request_id=request_id, events=events
+            )
+            agent = state.request_agent(approver)
+        else:
+            agent = state.agent
+            if agent is None:
+                raise RuntimeError("The model agent is not ready.")
+
         async with state.semaphore:
             # An initial role-only chunk, as OpenAI does: it lets clients render
             # the assistant bubble immediately, before any text exists.
             yield frame(sse_chunk(completion_id=completion_id, model=model, role="assistant"))
 
-            async for chunk in agent.stream(messages, **overrides):
-                # Stop generating the moment the client hangs up. Without this
-                # check the GPU keeps working on an answer nobody will read.
+            async def drive() -> None:
+                try:
+                    async for chunk in agent.stream(messages, **overrides):
+                        await events.put({"internal": "chunk", "chunk": chunk})
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - rendered as an SSE error below
+                    await events.put({"internal": "error", "error": exc})
+                finally:
+                    with contextlib.suppress(asyncio.QueueFull):
+                        events.put_nowait({"internal": "done"})
+
+            drive_task = asyncio.create_task(drive())
+            while True:
+                try:
+                    item = await asyncio.wait_for(events.get(), timeout=0.25)
+                except (TimeoutError, asyncio.TimeoutError):
+                    if await request.is_disconnected():
+                        logger.info("client disconnected; aborting generation")
+                        break
+                    if drive_task.done() and events.empty():
+                        break
+                    continue
+
+                internal = item.get("internal")
                 if await request.is_disconnected():
                     logger.info("client disconnected; aborting generation")
                     break
+                if internal == "done":
+                    break
+                if internal == "error":
+                    raise item["error"]
+                if internal != "chunk":
+                    yield frame({"ghuumi": item})
+                    continue
 
+                chunk = item["chunk"]
                 if chunk.delta or chunk.reasoning:
                     now = time.perf_counter()
                     if ttft_ms is None:
@@ -159,6 +259,36 @@ async def _stream_sse(
                             delta=chunk.delta or None,
                             reasoning=chunk.reasoning or None,
                         )
+                    )
+                if chunk.tool_calls and enable_tools:
+                    yield frame(
+                        {
+                            "ghuumi": {
+                                "event": "tool_calls",
+                                "calls": chunk.tool_calls,
+                            }
+                        }
+                    )
+                if chunk.tool_result and enable_tools:
+                    result = chunk.tool_result
+                    content = result.content
+                    status = (
+                        "failed"
+                        if content.startswith("ERROR:")
+                        else "denied"
+                        if content.startswith(("DENIED:", "NOT RUN:"))
+                        else "completed"
+                    )
+                    yield frame(
+                        {
+                            "ghuumi": {
+                                "event": "tool_result",
+                                "call_id": result.tool_call_id or "",
+                                "tool": result.name or "",
+                                "status": status,
+                                "output": content,
+                            }
+                        }
                     )
                 if chunk.usage:
                     usage = chunk.usage
@@ -206,8 +336,34 @@ async def _stream_sse(
         state.metrics.errors += 1
         logger.exception("stream failed")
         yield frame({"error": {"message": str(exc), "type": type(exc).__name__}})
+    finally:
+        if drive_task is not None and not drive_task.done():
+            drive_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await drive_task
+        await state.approvals.cancel_request(request_id)
 
     yield "data: [DONE]\n\n"
+
+
+@router.post(
+    "/v1/approvals/{approval_id}", dependencies=[Depends(require_auth)]
+)
+async def resolve_approval(
+    approval_id: str,
+    body: ApprovalDecision,
+    request: Request,
+    x_ghuumi_client: str | None = Header(default=None, alias="X-Ghuumi-Client"),
+) -> dict[str, str]:
+    """Approve or deny exactly one pending action from the tab that received it."""
+    state = get_state(request)
+    client_id = require_tool_client(x_ghuumi_client, request)
+    outcome = await state.approvals.resolve(approval_id, client_id, body.approved)
+    if outcome in {"not_found", "foreign"}:
+        raise ForbiddenError("This approval is no longer available to this client.")
+    if outcome == "expired":
+        raise ForbiddenError("This approval has expired; request the action again.")
+    return {"status": outcome}
 
 
 # ---------------------------------------------------------------------------
@@ -225,9 +381,21 @@ async def list_models(request: Request) -> ModelList:
 async def info(request: Request) -> dict:
     """Everything the UI's status panel needs, in one round trip."""
     state = get_state(request)
+    agent_config = state.config.agent.model_dump()
+    agent_config["mcp_servers"] = [
+        {
+            "name": server.name,
+            "transport": "http" if server.url else "stdio",
+            "timeout_s": server.timeout_s,
+            "include": list(server.include),
+            "approval_required": True,
+        }
+        for server in state.config.agent.mcp_servers
+    ]
     payload: dict[str, Any] = {
         "version": __version__,
         "academic_enabled": state.config.academic.enabled,
+        "auth_required": bool(state.config.server.api_key),
         "ready": state.ready,
         "loading": not state.ready and state.load_error is None,
         "error": state.load_error,
@@ -237,8 +405,9 @@ async def info(request: Request) -> dict:
             "backend": state.config.backend.model_dump(exclude={"api_key"}),
             "generation": state.config.generation.model_dump(),
             "thinking_mode": state.config.thinking_mode.model_dump(),
-            "agent": state.config.agent.model_dump(),
+            "agent": agent_config,
         },
+        "tool_access": state.tool_access(),
         "metrics": state.metrics.snapshot(),
     }
     if state.agent is not None:

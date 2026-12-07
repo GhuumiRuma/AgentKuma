@@ -26,6 +26,7 @@ from pydantic import ValidationError
 from ghuumi.agent import commands
 from ghuumi.agent.commands import (
     RunCommandTool,
+    RunShellTool,
     _argv,
     _Capture,
     _check_batch_arguments,
@@ -38,7 +39,7 @@ from ghuumi.agent.commands import (
 )
 from ghuumi.agent.workspace import Workspace
 from ghuumi.core.config import WorkspaceConfig, program_name
-from ghuumi.core.errors import ToolError
+from ghuumi.core.errors import ConfigError, ToolError
 
 windows_only = pytest.mark.skipif(os.name != "nt", reason="Windows behaviour")
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX behaviour")
@@ -123,6 +124,10 @@ def make_tool(root: Path, **settings: object) -> RunCommandTool:
     return RunCommandTool(Workspace(WorkspaceConfig(root=str(root), **settings)))
 
 
+def make_shell_tool(root: Path, **settings: object) -> RunShellTool:
+    return RunShellTool(Workspace(WorkspaceConfig(root=str(root), **settings)))
+
+
 async def run(root: Path, command: list, **arguments: object) -> str:
     action = await make_tool(root).prepare(command=command, **arguments)
     return await action.apply()
@@ -178,6 +183,53 @@ async def test_run_command_runs_only_after_approval_and_says_what_it_allows(root
     )
 
 
+async def test_run_shell_is_opt_in_and_runs_only_the_prepared_script(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ConfigError, match="no shell is allowed"):
+        make_shell_tool(root)
+
+    monkeypatch.setattr(
+        RunShellTool, "_interpreter", staticmethod(lambda shell, path: Path(sys.executable))
+    )
+    monkeypatch.setattr(
+        RunShellTool, "_arguments", staticmethod(lambda shell, script: ["-c", script])
+    )
+    tool = make_shell_tool(root, allowed_shells=["PowerShell.EXE"])
+    action = await tool.prepare(
+        shell="powershell",
+        script="from pathlib import Path; Path('shell-ran.txt').write_text('yes')",
+    )
+    assert "shell:   powershell" in action.summary
+    assert "script:" in action.summary and "shell-ran.txt" in action.summary
+    assert "runs with your user permissions" in action.summary
+    assert not (root / "shell-ran.txt").exists()
+    result = await action.apply()
+    assert "Command finished with exit code 0" in result
+    assert (root / "shell-ran.txt").read_text(encoding="utf-8") == "yes"
+    assert await tool.safe_run(shell="powershell", script="pass") == (
+        "ERROR: run_shell runs only through prepare() and the user's approval."
+    )
+
+
+async def test_run_shell_rejects_bad_scripts_before_approval(root: Path) -> None:
+    tool = make_shell_tool(root, allowed_shells=["pwsh"])
+    for args, message in (
+        ({"shell": "cmd", "script": "dir"}, "is not an enabled shell"),
+        ({"shell": "pwsh", "script": ""}, "script must be a non-empty string"),
+        ({"shell": "pwsh", "script": "Write-Host 'x\0'"}, "script contains a NUL"),
+        ({"shell": "pwsh", "script": "echo x", "cwd": ".."}, "uses '..'"),
+        ({"shell": "pwsh", "script": "echo x", "timeout_s": float("nan")}, "timeout_s"),
+        ({"shell": "pwsh", "script": "echo " + "x" * 16000}, "script is too long"),
+    ):
+        with pytest.raises(ToolError, match=message):
+            await tool.prepare(**args)
+    with pytest.raises(ToolError, match="Command Prompt scripts are limited"):
+        await make_shell_tool(root, allowed_shells=["cmd"]).prepare(
+            shell="cmd", script="echo " + "x" * 8000
+        )
+
+
 @pytest.mark.parametrize(
     ("command", "message"),
     [
@@ -230,6 +282,18 @@ def test_numbers_in_a_command_become_arguments() -> None:
 def test_the_allowed_list_takes_bare_names_and_never_a_shell(name: str, message: str) -> None:
     with pytest.raises(ValidationError, match=message):
         WorkspaceConfig(allowed_commands=["python", name])
+
+
+def test_shell_interpreters_do_not_bypass_policy_or_run_profiles() -> None:
+    powershell = RunShellTool._arguments("powershell", "Write-Output hi")
+    assert powershell == [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Write-Output hi",
+    ]
+    assert RunShellTool._arguments("cmd", "echo hi") == ["/d", "/s", "/c", "echo hi"]
 
 
 def test_the_allowed_list_is_normalized() -> None:

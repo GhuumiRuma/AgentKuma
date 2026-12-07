@@ -20,6 +20,11 @@
    It then trims `max_tokens` to the room the prepared prompt leaves in the context window.
 3. **Generate.** `backend.generate()` for `complete()`, `backend.stream()` for `stream()`.
 4. **Run tools, if any are offered.** The tool declarations go with the request. When the model replies with tool calls, the agent runs each one through `ToolBelt.invoke()`, which asks the approver first for anything that would change something. It escapes the chat control tokens in the results, appends them and goes back to step 2, for at most `agent.max_tool_iterations` rounds (see "The tool loop" below).
+5. **Clone approver policy without cloning the model.**
+   `with_approver()` returns a request-local shallow agent that shares the
+   backend, knowledge and tool instances, but has a distinct `ToolBelt.approver`,
+   action lock and forced-approval set. Every invocation passes the backend
+   tool-call ID into `ApprovalRequest.call_id` for the web status flow.
 5. **Log.** It writes one INFO line on the `agent.chat` logger with token counts and timing.
 
 The agent stores no conversation. Its state is set in `__init__`:
@@ -37,7 +42,8 @@ The agent stores no conversation. Its state is set in `__init__`:
 | Caller | Uses | Per-call overrides passed |
 |---|---|---|
 | `src\ghuumi\server\app.py` / `routes_chat.py` | `complete()` and `stream()`; `describe()` for `GET /v1/info`. No approver, so only read-only tools are offered. | The request's sampling fields (`ChatCompletionRequest.generation_overrides()`). |
-| `src\ghuumi\cli.py` (`ghuumi chat`) | `stream(history, transcript=turn, **overrides)`, with `approver=_approve`, the y/N prompt. The only caller that can offer tools that change things. | `temperature`, `max_tokens`, `thinking`, `thinking_budget` from the flags, with every message. A flag left out is `None`, so the presets apply; see "CLI flags" below. |
+| `src\ghuumi\cli.py` (`ghuumi chat`) | `stream(..., approver=_approve)` with the terminal y/N prompt. | sampling flags |
+| `src\ghuumi\server\routes_chat.py` (`serve` / `app`) | For tool-enabled streaming only: `state.request_agent(request approver)`; plain API calls keep the shared no-approver agent. | HTTP generation fields |
 | `src\ghuumi\eval\harness.py` (`ghuumi eval`) | `complete()`, no approver. | `temperature=0.0`, plus `max_tokens` from the case. |
 | `src\ghuumi\eval\benchmarks\runner.py` (`ghuumi bench run`) | `resolve_params()`; `prepare()` only with `--use-agent-prompt`. No approver. | `thinking`, `thinking_budget`, `temperature`. It calls the backend directly. |
 
@@ -55,7 +61,9 @@ The agent stores no conversation. Its state is set in `__init__`:
   - A single `generation` block cannot serve both modes. So `thinking_mode` holds the thinking preset, and it applies only when thinking is on.
 - **`resolve_params` is public** so that the benchmark runner decodes exactly the way chat does. A benchmark score is only meaningful for the configuration that users actually run.
 - **`prepare` is public and changes nothing** outside its result (it only reads the documentation indexes and logs), so that tests can assert on the exact prompt without running a model. That is the fastest way to catch the bug class "the model is fine, but the prompt is wrong".
-- **The approver comes from the caller.** Only the caller knows whether a person is there to answer. The loop is the same everywhere; what it offers depends on whether it was given an approver, so an interface that cannot ask can never change a file or run a program.
+- **The approver comes from the caller.** Terminal, web and desktop supply one
+  explicitly. Evals and plain API clients do not, so the loop withholds side
+  effects rather than guessing.
 
 ## Mental model
 
@@ -110,7 +118,7 @@ max_tokens = min(max_tokens, max(1, backend.context_length - count_tokens(prepar
 
 - **Tool declarations take room too.**
   - `tool_tokens` is 0 when no tools are offered. Otherwise it is `len(json.dumps(specs)) / 3 + 150`: the chat template renders the declarations into the prompt, so they use the window like any message.
-  - Measured: `current_time` alone costs 273 tokens. `ghuumi chat --workspace` (the five project-folder tools) costs about 1,500, a little more for a longer `allowed_commands` list, since `run_command` lists the allowed programs.
+  - Measured: `current_time` alone costs 273 tokens. `--workspace` (the normal project tools) costs about 1,500, plus shell/MCP tool schemas when explicitly enabled.
 - **Reserved room.**
   - `complete()` and `stream()` pass `reserve_tokens=params.max_tokens`, the *resolved* value. A thinking turn therefore reserves `thinking_mode.max_tokens`, not `generation.max_tokens`.
   - The room for the reply has to be reserved up front: a prompt that fills the window leaves nothing to generate into.
@@ -206,6 +214,7 @@ flowchart TD
 | Name | Signature | What it's for |
 |---|---|---|
 | `ChatAgent` | `ChatAgent(backend: Backend, config: GhuumiConfig, *, approver: Approver \| None = None)` | Builds `memory = get_policy(config.agent.memory_policy)` (an unknown name logs a warning and falls back to `sliding_window`) and `tools = ToolBelt(config.agent.enabled_tools, workspace=config.agent.workspace, approver=approver)`, reads every `config.agent.knowledge_files` pack (`ConfigError` for an unreadable or invalid one), and opens every `config.agent.knowledge_indexes` index with `open_index` (`ConfigError` for a missing or invalid one). An unknown tool name raises `RegistryError`. Without an `approver`, tools that change things and the project-folder tools are withheld, with a warning; with one, a project-folder tool with no `agent.workspace.root`, or a root that is not a folder, raises `ConfigError`. With tools left to offer, it calls `backend.check_tools(specs)`, which raises `ConfigError` for a backend that cannot call tools. Never loads the backend, so callers build it before `backend.load()`. |
+| `ChatAgent.with_approver` | `with_approver(approver, *, action_lock=None, force_approval_names=()) -> ChatAgent` | Request-scoped policy clone used by the web server. It does not reload the backend or reconnect MCP servers. |
 | `ChatAgent.backend`, `.config`, `.memory`, `.tools`, `.knowledge`, `.indexes` | attributes | The wrapped `Backend`, the `GhuumiConfig`, the `MemoryPolicy`, the `ToolBelt`, the list of `KnowledgePack`s and the list of `DocIndex`es. |
 | `ChatAgent.prepare` | `prepare(messages: Sequence[Message], *, extra_context: str \| None = None, reserve_tokens: int \| None = None) -> list[Message]` | Changes nothing outside its result. Returns `memory.apply(ensure_system_message(messages, build_system_prompt(...)), budget, backend.count_tokens)`, repaired by `_keep_well_formed()` so that tool calls and results still pair up and the latest request is kept (see "The history budget"). The last system-prompt section, "Relevant context:", holds the reference packs cut to `agent.max_knowledge_chars` (`reference_context()`), then `extra_context`. With indexes, `_apply_memory` first puts the passages from `find_passages` at the start of the latest user message, as an `excerpt_block` of at most `agent.max_retrieved_chars`, and halves that limit until the trimmed prompt fits the budget; `build_system_prompt` adds `EXCERPTS_RULE`. With `agent.expertise` or packs configured, a prompt still over the budget after trimming raises `ContextLengthExceededError`. `reserve_tokens` defaults to `config.generation.max_tokens`; at most half the window is reserved. |
 | `ChatAgent.resolve_params` | `resolve_params(**overrides) -> GenerationParams` | Applies the precedence above. `overrides` are `GenerationParams` field names. `None` values are ignored. Values are not re-validated (`model_copy`). An unknown name is attached to the copy but never sent. |
@@ -409,7 +418,7 @@ Pass `approver=` an async function that takes an `ApprovalRequest` and returns `
 | The logged TTFT is far below the time to the first answer word. | TTFT counts the first thought. | Expected with thinking on. The server's final `stats.thinking_ms` measures the thinking phase. |
 | `The transformers backend cannot call tools, and tools are enabled (agent.enabled_tools, or ghuumi chat --workspace).` before any model loads (also for `llamacpp`). | `ChatAgent.__init__` calls `backend.check_tools()`. Only `echo`, `openai_compat` and `llamacpp_server` pass tools to the model. | Use `llamacpp_server` (for example `-c qwen36`) or `openai_compat` with a server that supports tool calls, or empty `agent.enabled_tools`. |
 | `The project-folder tools are enabled, but no project folder is set.` | In `ghuumi chat`, a project-folder tool is in `agent.enabled_tools`, and `agent.workspace.root` is empty. | `ghuumi chat --workspace DIR`, or set `agent.workspace.root`. |
-| The log warns `not offering write_file, ...: they need approval, and nobody here can give it`, and the model never calls them. | The caller passed no approver: the server, the UI, `ghuumi eval` and `ghuumi bench` never do. | Expected: nothing that cannot ask may change files or run programs. Use `ghuumi chat --workspace DIR`. |
+| The log warns `not offering write_file, ...` on the shared plain agent. | A no-approver caller is serving an ordinary request/eval/bench. | Expected. Tool-enabled web/app requests use the separate cloned agent after an explicit opt-in. |
 | A reply ends with `[Stopped after 10 tool rounds (agent.max_tool_iterations). Reply 'continue' to let it keep going.]`, and the finish reason is `tool_calls`. | The model was still calling tools when the cap was reached. | Reply "continue", or raise `agent.max_tool_iterations` (at most 100). |
 | A tool result reads `ERROR: the arguments for <tool> are not valid JSON ...`. | The model wrote malformed arguments. Nothing was run. | Usually none: the model reads the error and sends the call again. |
 | A tool result reads `ERROR: the arguments for <tool> could not be read: a number in them is too long, or they nest too deeply. ...`. | A number in the arguments has more than 4,300 digits (Python's limit for reading one), or they nest thousands of levels deep. Nothing was run. | Usually none, as above. |

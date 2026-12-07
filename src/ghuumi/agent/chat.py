@@ -147,6 +147,27 @@ class ChatAgent:
             )
         return prepared
 
+    def with_approver(
+        self,
+        approver: Approver,
+        *,
+        action_lock: Any = None,
+        force_approval_names: Sequence[str] = (),
+    ) -> ChatAgent:
+        """Clone this agent for one request without mutating the shared tool belt."""
+        clone = object.__new__(type(self))
+        clone.__dict__ = self.__dict__.copy()
+        clone.tools = self.tools.with_approver(
+            approver,
+            action_lock=action_lock,
+            force_approval_names=force_approval_names,
+        )
+        clone._specs = clone.tools.specs() if clone.tools else None
+        clone._tool_tokens = (
+            int(len(json.dumps(clone._specs)) / 3) + 150 if clone._specs else 0
+        )
+        return clone
+
     def _apply_memory(self, messages: list[Message], budget: int) -> list[Message]:
         """Run the memory policy, first adding documentation excerpts to the latest question.
 
@@ -377,7 +398,9 @@ class ChatAgent:
             content = arguments
         else:
             try:
-                content = await self.tools.invoke(name, arguments)
+                content = await self.tools.invoke(
+                    name, arguments, call_id=str(call.get("id") or "")
+                )
             except Exception as exc:  # noqa: BLE001 - reported to the model, like any tool failure
                 logger.exception("tool call %s failed", name)
                 content = f"ERROR: tool '{name}' failed: {type(exc).__name__}: {exc}"

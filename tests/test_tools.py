@@ -222,6 +222,42 @@ async def test_the_default_prepare_shows_the_call_and_runs_it_on_apply() -> None
     assert await action.apply() == "a=é,b=2"
 
 
+async def test_request_belts_share_tools_but_not_approvers_or_action_execution() -> None:
+    original_answer, _ = approver(False)
+    original = belt_with_change(original_answer)[0]
+    request_answer, request_asked = approver(True)
+    gate = asyncio.Lock()
+    request_belt = original.with_approver(request_answer, action_lock=gate)
+    tool = original.tools["change"]
+
+    assert request_belt is not original
+    assert request_belt.tools is original.tools
+    assert request_belt.approver is request_answer
+    assert request_belt.action_lock is gate
+    assert await request_belt.invoke("change", {"value": "web"}) == "changed to web"
+    assert await original.invoke("change", {"value": "terminal"}) == declined("change")
+    assert isinstance(tool, ChangeTool)
+    assert tool.applied == ["web"]
+    assert request_asked == [
+        ApprovalRequest(tool="change", arguments={"value": "web"}, summary="Change to web")
+    ]
+
+
+async def test_request_belt_can_force_an_auto_approved_mcp_style_tool() -> None:
+    answer, asked = approver(False)
+    original = ToolBelt([], approver=answer)
+    browser = EchoArgsTool()
+    browser.name = "mcp_browser_click"
+    original.tools[browser.name] = browser
+    request = original.with_approver(
+        answer, force_approval_names=["mcp_browser_click"]
+    )
+    assert await request.invoke("mcp_browser_click", {"selector": "#save"}) == declined(
+        "mcp_browser_click"
+    )
+    assert asked[0].summary == 'mcp_browser_click({"selector": "#save"})'
+
+
 def test_tools_that_change_things_are_offered_only_with_an_approver(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(TOOLS._items, "change", ChangeTool)
     belt = ToolBelt(["change", "current_time", "change"])

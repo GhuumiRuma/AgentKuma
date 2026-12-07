@@ -1,13 +1,17 @@
 # `src\ghuumi\agent\commands.py`
 
-> `run_command`: how the agent builds, tests and installs in the project folder. Every command is shown to you first, has no shell, and is stopped at its time limit with the programs it started.
+> `run_command`: the argv-only build/test runner; and the separate, explicitly opted-in `run_shell` for PowerShell or Command Prompt scripts. Every action is shown to you first and stopped at its time limit with the programs it started.
 
 **Read this when:** the agent should run `npm test`, `dotnet build` or `python -m pytest`, a command is refused, you want to allow another program, or a command's output looks cut.
 
 ---
 
 ## What it does
-This file defines `RunCommandTool`, the `run_command` tool that `ghuumi chat --workspace DIR` turns on beside the four file tools ([workspace.md](workspace.md)). The model sends a command as a list, the program and then each argument. Ghuumi then:
+This file defines `RunCommandTool`, the `run_command` tool that `chat`, `serve` and
+`app` enable with `--workspace DIR` beside the file tools
+([workspace.md](workspace.md)). It also defines `RunShellTool`, enabled only by
+`--shell powershell`, `--shell pwsh` or `--shell cmd`. The model sends a regular
+command as a list, the program and then each argument. Ghuumi then:
 
 1. checks the list, and finds the program: an allowed name on a cleaned-up PATH, or an allowed program file inside the project folder;
 2. shows you the exact command line, the folder it runs in, the full path of the program, and its time limit, and waits for `Allow this? [y/N]`;
@@ -15,11 +19,21 @@ This file defines `RunCommandTool`, the `run_command` tool that `ghuumi chat --w
 4. at exit, timeout or cancel, ends the program **and everything it started**, even programs that detached themselves (except on macOS and BSD);
 5. returns the exit code and the output (stdout and stderr together), cut to `max_output_chars`.
 
+`run_shell` has a separate schema (`shell`, `script`, `cwd`, `timeout_s`).
+It validates the script, resolves only an explicitly enabled interpreter on the
+cleaned PATH, and prepares a summary containing a JSON-escaped exact script,
+the interpreter, folder, permission warning and time limit. It reuses the same
+`_run` process-job/session containment and output limiter as `run_command`.
+
 ## Why it exists
 A model that writes code without running it cannot know whether the code works. With `run_command` it can run the tests, read the failure, fix the file and run them again, the loop a developer uses for any language. Builds and package managers (`npm`, `dotnet`, `pip`) also need a way to run.
 
 Running programs is also the riskiest thing an agent can do, so the tool is shaped to make each command easy to judge and hard to smuggle into:
 - **No shell.** Nothing a model writes, and nothing it read in a file, can add `&& del ...` to an approved command.
+- **Shells are opt-in.** The regular allowlist still refuses `cmd`, `powershell`
+  and `pwsh`. `run_shell` is registered only when `allowed_shells` is non-empty
+  or the CLI receives `--shell`; it never makes those names valid for
+  `run_command`.
 - **Allowed programs only**, found where a file the agent wrote cannot pose as one.
 - **No secrets** from your environment.
 - **Nothing left running** after the time limit (on macOS and BSD, except programs that detach themselves).
@@ -70,6 +84,7 @@ Running programs is also the riskiest thing an agent can do, so the tool is shap
 | `RunCommandTool.prepare` | `async prepare(**kwargs) -> Action` | Arguments: `command` (a list, required), `cwd` (a folder in the project, default `"."`) and `timeout_s` (a finite number, at least 1; at most the configured limit is used). Validates them, resolves the program and folder, and returns the `Action`. Raises `ToolError` for every refusal. The `Action` resolves the folder and the program again just before the start, and refuses if either changed. |
 | `RunCommandTool.run` | `async run(**kwargs) -> str` | Refuses: the tool acts only through `prepare()` and approval. |
 | `RunCommandTool.timeout_s` | `int` | `command_timeout_s + 30`: the outer safety net for `Tool.safe_apply`. The process itself stops at the inner limit. |
+| `RunShellTool` | `RunShellTool(workspace: Workspace)` | Explicit shell tool. Its schema offers only `workspace.allowed_shells`; supported values are `powershell`, `pwsh`, and `cmd`. |
 | `build_env` | `build_env(root: Path) -> dict[str, str]` | The reduced environment, with the cleaned-up PATH. |
 | `safe_path` | `safe_path(value: str, root: Path) -> str` | A PATH string without empty, relative, in-project and Ghuumi-venv entries. |
 | `which` | `which(name: str, path: str) -> Path \| None` | Find a program on `path` as the OS would, accepting only real program files. |
@@ -80,6 +95,7 @@ The config is in `src\ghuumi\core\config.py`, `WorkspaceConfig` (under `agent.wo
 | Field | Default | Meaning |
 |---|---|---|
 | `allowed_commands` | `[python, node, npm, npx, dotnet]` | Programs `run_command` may start, by bare name. Shells and launchers are refused. |
+| `allowed_shells` | `[]` | Explicit `run_shell` opt-in. Empty is the safe default. |
 | `command_timeout_s` | `300` | Time limit per command, 1–3600 s. The model can ask for less, never more. |
 | `max_output_chars` | `16000` | Most characters of output returned to the model (shared with the file tools). |
 
@@ -105,6 +121,20 @@ Allow this? [y/N]
 ```
 
 Check that `program:` points where you expect. A path inside the project folder means the agent is running a file in the project.
+
+For a PowerShell task:
+
+```powershell
+ghuumi chat  -c qwen36 -w C:\projects\hello-node --shell powershell
+ghuumi serve -c qwen36 -w C:\projects\hello-node --shell pwsh
+ghuumi app   -c qwen36 -w C:\projects\hello-node --shell cmd
+```
+
+The web and desktop interfaces show a structured approval card; terminal chat
+uses the same `Action` through its Rich prompt. Nothing runs when the action is
+denied, expires, the client disconnects, or the prepared folder/interpreter
+changes. A shell script has the user's permissions and may leave the workspace:
+the folder restriction is not a sandbox for shell code.
 
 On macOS and BSD the last line reads `stops after 300s, with the programs it starts (but not ones that detach themselves)`, because there Ghuumi can stop only the command's process group.
 

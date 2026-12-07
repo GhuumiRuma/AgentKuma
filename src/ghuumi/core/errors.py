@@ -60,6 +60,12 @@ class AuthError(GhuumiError):
     http_status = 401
 
 
+class ForbiddenError(GhuumiError):
+    """The caller is authenticated but may not perform this action."""
+
+    http_status = 403
+
+
 class BackendError(GhuumiError):
     """A backend failed to load, or failed during generation."""
 

@@ -72,6 +72,24 @@ async def test_mcp_call_runs_only_after_approval(server: McpServerConfig) -> Non
     assert "tool: add" in asked[0].summary
 
 
+async def test_playwright_style_mcp_calls_each_wait_for_explicit_approval(
+    server: McpServerConfig,
+) -> None:
+    browser = server.model_copy(update={"name": "playwright"})
+    asked: list[ApprovalRequest] = []
+
+    async def approver(request: ApprovalRequest) -> bool:
+        asked.append(request)
+        return True
+
+    belt = ToolBelt([], approver=approver, mcp_servers=[browser])
+    await belt.invoke("mcp_playwright_add", {"a": 1, "b": 2})
+    await belt.invoke("mcp_playwright_add", {"a": 3, "b": 4})
+    assert len(asked) == 2
+    assert all("MCP server: playwright" in request.summary for request in asked)
+    assert all(request.tool == "mcp_playwright_add" for request in asked)
+
+
 async def test_auto_approve_and_include(server: McpServerConfig) -> None:
     cfg = server.model_copy(update={"include": ["add"], "auto_approve": ["add"]})
 
@@ -81,6 +99,19 @@ async def test_auto_approve_and_include(server: McpServerConfig) -> None:
     belt = ToolBelt([], approver=never, mcp_servers=[cfg])
     assert list(belt.tools) == ["mcp_calc_add"]
     assert await belt.invoke("mcp_calc_add", {"a": 2, "b": 2}) == "4"
+
+    asked: list[ApprovalRequest] = []
+
+    async def approve(request: ApprovalRequest) -> bool:
+        asked.append(request)
+        return True
+
+    forced = server.model_copy(
+        update={"include": ["add"], "auto_approve": ["add"], "force_approval": True}
+    )
+    forced_belt = ToolBelt([], approver=approve, mcp_servers=[forced])
+    assert await forced_belt.invoke("mcp_calc_add", {"a": 2, "b": 2}) == "4"
+    assert len(asked) == 1
 
 
 def test_mcp_tools_withheld_without_approver(server: McpServerConfig) -> None:
@@ -113,11 +144,23 @@ def test_tool_names_are_safe_and_unique() -> None:
 def test_load_mcp_file(tmp_path: Path) -> None:
     path = tmp_path / "mcp.json"
     path.write_text(
-        json.dumps({"mcpServers": {"my.srv": {"command": "npx", "args": ["-y", "pkg"], "autoApprove": ["ls"]}}}),
+        json.dumps(
+            {
+                "mcpServers": {
+                    "my.srv": {
+                        "command": "npx",
+                        "args": ["-y", "pkg"],
+                        "autoApprove": ["ls"],
+                        "forceApproval": True,
+                    }
+                }
+            }
+        ),
         encoding="utf-8",
     )
     (server,) = load_mcp_file(str(path))
     assert server.name == "my_srv" and server.auto_approve == ["ls"]
+    assert server.force_approval is True
     path.write_text("{}", encoding="utf-8")
     with pytest.raises(ConfigError):
         load_mcp_file(str(path))

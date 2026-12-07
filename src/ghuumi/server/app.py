@@ -20,8 +20,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import mimetypes
+import secrets
 import time
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -31,9 +33,10 @@ from fastapi.staticfiles import StaticFiles
 
 from ghuumi import __version__
 from ghuumi.agent.chat import ChatAgent
+from ghuumi.agent.tools import WORKSPACE_TOOLS, ApprovalRequest, Approver
 from ghuumi.backends.base import Backend
 from ghuumi.core.config import REPO_ROOT, GhuumiConfig, load_config
-from ghuumi.core.errors import BackendError, GhuumiError
+from ghuumi.core.errors import BackendError, ConfigError, GhuumiError
 from ghuumi.core.logging import get_logger, setup_logging
 from ghuumi.core.registry import BACKENDS
 
@@ -46,6 +49,169 @@ UI_DIR = REPO_ROOT / "ui"
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("text/css", ".css")
+
+
+async def _deny_web_action(_: ApprovalRequest) -> bool:
+    """The shared tool agent can only be cloned with a request's real approver."""
+    return False
+
+
+@dataclass
+class PendingApproval:
+    """One immutable approval, owned by one stream and browser tab."""
+
+    approval_id: str
+    request_id: str
+    client_id: str
+    request: ApprovalRequest
+    future: asyncio.Future[bool]
+    events: asyncio.Queue[dict[str, Any]]
+    expires_at: float
+    expires_monotonic: float
+
+
+class ApprovalBroker:
+    """Bind single-use web approvals to a request-scoped agent."""
+
+    def __init__(self, timeout_s: float) -> None:
+        self.timeout_s = timeout_s
+        self._pending: dict[str, PendingApproval] = {}
+        self._lock = asyncio.Lock()
+
+    def approver(
+        self,
+        *,
+        client_id: str,
+        request_id: str,
+        events: asyncio.Queue[dict[str, Any]],
+    ) -> Approver:
+        async def approve(request: ApprovalRequest) -> bool:
+            approval_id = secrets.token_urlsafe(24)
+            expires_monotonic = time.monotonic() + self.timeout_s
+            expires_at = time.time() + self.timeout_s
+            future = asyncio.get_running_loop().create_future()
+            pending = PendingApproval(
+                approval_id=approval_id,
+                request_id=request_id,
+                client_id=client_id,
+                request=request,
+                future=future,
+                events=events,
+                expires_at=expires_at,
+                expires_monotonic=expires_monotonic,
+            )
+            async with self._lock:
+                self._pending[approval_id] = pending
+            await events.put(
+                {
+                    "event": "approval_required",
+                    "approval": {
+                        "id": approval_id,
+                        "request_id": request_id,
+                        "call_id": request.call_id or "",
+                        "tool": request.tool,
+                        "arguments": request.arguments,
+                        "summary": request.summary,
+                        "expires_at": expires_at,
+                    },
+                }
+            )
+            try:
+                remaining = max(0.0, expires_monotonic - time.monotonic())
+                approved = await asyncio.wait_for(
+                    asyncio.shield(future), timeout=remaining
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                if future.done() and not future.cancelled():
+                    return future.result()
+                await self._finish_expired(pending)
+                return False
+            except asyncio.CancelledError:
+                await self._remove(pending, cancel=True)
+                raise
+            finally:
+                async with self._lock:
+                    if self._pending.get(approval_id) is pending:
+                        del self._pending[approval_id]
+            return approved
+
+        return approve
+
+    async def resolve(self, approval_id: str, client_id: str, approved: bool) -> str:
+        """Resolve once, or report not-found/cross-client/stale without leaking details."""
+        async with self._lock:
+            pending = self._pending.get(approval_id)
+            if pending is None:
+                return "not_found"
+            if pending.client_id != client_id:
+                return "foreign"
+            if pending.expires_monotonic <= time.monotonic():
+                del self._pending[approval_id]
+                outcome = "expired"
+            else:
+                del self._pending[approval_id]
+                outcome = "approved" if approved else "denied"
+            future = pending.future
+            request = pending.request
+        if not future.done():
+            future.set_result(outcome == "approved")
+        await pending.events.put(
+            {
+                "event": "approval_status",
+                "approval_id": approval_id,
+                "call_id": request.call_id or "",
+                "status": outcome,
+            }
+        )
+        return outcome
+
+    async def cancel_request(self, request_id: str) -> int:
+        """Fail every pending action for a disconnected or cancelled request."""
+        async with self._lock:
+            found = [
+                pending
+                for pending in self._pending.values()
+                if pending.request_id == request_id
+            ]
+            for pending in found:
+                del self._pending[pending.approval_id]
+        for pending in found:
+            if not pending.future.done():
+                pending.future.set_result(False)
+        return len(found)
+
+    async def close(self) -> None:
+        async with self._lock:
+            found = list(self._pending.values())
+            self._pending.clear()
+        for pending in found:
+            if not pending.future.done():
+                pending.future.set_result(False)
+
+    async def pending_for(self, request_id: str) -> int:
+        async with self._lock:
+            return sum(1 for item in self._pending.values() if item.request_id == request_id)
+
+    async def _remove(self, pending: PendingApproval, *, cancel: bool) -> None:
+        async with self._lock:
+            if self._pending.get(pending.approval_id) is pending:
+                del self._pending[pending.approval_id]
+        if cancel and not pending.future.done():
+            pending.future.cancel()
+
+    async def _finish_expired(self, pending: PendingApproval) -> None:
+        async with self._lock:
+            if self._pending.get(pending.approval_id) is not pending:
+                return
+            del self._pending[pending.approval_id]
+        await pending.events.put(
+            {
+                "event": "approval_status",
+                "approval_id": pending.approval_id,
+                "call_id": pending.request.call_id or "",
+                "status": "expired",
+            }
+        )
 
 
 class Metrics:
@@ -92,8 +258,11 @@ class AppState:
         self.config = config
         self.backend: Backend | None = None
         self.agent: ChatAgent | None = None
+        self.tool_agent: ChatAgent | None = None
         self.metrics = Metrics()
         self.semaphore = asyncio.Semaphore(config.server.max_concurrent_requests)
+        self.action_lock = asyncio.Lock()
+        self.approvals = ApprovalBroker(config.server.approval_timeout_s)
         self.load_error: str | None = None
         self._load_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
@@ -111,20 +280,84 @@ class AppState:
         async with self._lock:
             if self.ready:
                 return
+            backend: Backend | None = None
+            tool_agent: ChatAgent | None = None
             try:
                 cfg = self.config.backend
                 logger.info("initializing backend '%s' -> %s", cfg.name, cfg.model)
                 backend = BACKENDS.create(cfg.name, cfg)
                 # Before load: a bad knowledge pack must not leave a model holding memory.
                 agent = ChatAgent(backend, self.config)
+                if self._web_tools_configured():
+                    tool_agent = ChatAgent(
+                        backend, self.config, approver=_deny_web_action
+                    )
                 await backend.load()
                 self.backend = backend
                 self.agent = agent
+                self.tool_agent = tool_agent
                 self.load_error = None
                 logger.info("server ready at http://%s:%d", self.config.server.host, self.config.server.port)
+            except asyncio.CancelledError:
+                if tool_agent is not None:
+                    tool_agent.tools.close()
+                if backend is not None:
+                    with contextlib.suppress(Exception):
+                        await backend.aclose()
+                raise
             except Exception as exc:  # noqa: BLE001 - reported via /healthz
+                if tool_agent is not None:
+                    tool_agent.tools.close()
+                if backend is not None:
+                    with contextlib.suppress(Exception):
+                        await backend.aclose()
                 self.load_error = str(exc)
                 logger.error("backend failed to load: %s", exc)
+
+    def _web_tools_configured(self) -> bool:
+        names = set(self.config.agent.enabled_tools)
+        return bool(self.config.agent.workspace.root) and bool(
+            names.intersection({*WORKSPACE_TOOLS, "run_shell"})
+            or self.config.agent.mcp_servers
+        )
+
+    def request_agent(self, approver: Approver) -> ChatAgent:
+        """Return an isolated agent whose approver belongs to one HTTP request."""
+        if self.tool_agent is None:
+            raise ConfigError(
+                "This server has no approved workspace tools.",
+                hint=(
+                    "Start it with --workspace DIR (and --mcp-file or --shell when needed), "
+                    "then enable tools in the UI."
+                ),
+            )
+        mcp_tools = [
+            name for name in self.tool_agent.tools.tools if name.startswith("mcp_")
+        ]
+        return self.tool_agent.with_approver(
+            approver,
+            action_lock=self.action_lock,
+            force_approval_names=mcp_tools,
+        )
+
+    def tool_access(self) -> dict[str, Any]:
+        """Safe tool metadata for the UI, without MCP env, args, headers or secrets."""
+        agent = self.tool_agent
+        if agent is None:
+            return {
+                "available": False,
+                "workspace": None,
+                "tools": [],
+                "mcp_servers": [],
+                "errors": [],
+            }
+        return {
+            "available": bool(agent.tools),
+            "workspace": str(self.config.agent.workspace.root),
+            "tools": list(agent.tools.tools),
+            "mcp_servers": [server.name for server in self.config.agent.mcp_servers],
+            "errors": list(agent.tools.mcp_errors),
+        }
 
     async def ensure_ready(self, timeout_s: float = 600.0) -> ChatAgent:
         """Await model readiness, raising a useful error if it failed."""
@@ -149,11 +382,15 @@ class AppState:
         VRAM is released before the new one allocates — doing it the other way
         round reliably OOMs on a single GPU.
         """
-        async with self._lock:
+        await self.approvals.close()
+        async with self.action_lock, self._lock:
+            if self.tool_agent is not None:
+                self.tool_agent.tools.close()
             if self.backend is not None:
                 await self.backend.aclose()
             self.backend = None
             self.agent = None
+            self.tool_agent = None
             self.load_error = None
             self._load_task = None
 
@@ -165,12 +402,17 @@ class AppState:
             raise BackendError(f"Failed to load new backend: {self.load_error}")
 
     async def shutdown(self) -> None:
+        await self.approvals.close()
         if self._load_task is not None:
             self._load_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._load_task
-        if self.backend is not None:
-            await self.backend.aclose()
+        async with self.action_lock:
+            if self.tool_agent is not None:
+                self.tool_agent.tools.close()
+                self.tool_agent = None
+            if self.backend is not None:
+                await self.backend.aclose()
 
 
 def create_app(config: GhuumiConfig | None = None) -> FastAPI:
@@ -181,6 +423,19 @@ def create_app(config: GhuumiConfig | None = None) -> FastAPI:
     """
     config = config or load_config()
     setup_logging(config.telemetry.log_level, fmt=config.telemetry.log_format)
+    if (
+        config.agent.workspace.root
+        and (
+            config.agent.mcp_servers
+            or set(config.agent.enabled_tools).intersection({*WORKSPACE_TOOLS, "run_shell"})
+        )
+        and config.server.host not in {"127.0.0.1", "localhost", "::1"}
+        and config.server.api_key is None
+    ):
+        raise ConfigError(
+            "Workspace tools on a non-loopback server require server.api_key.",
+            hint="Bind to 127.0.0.1, or set server.api_key before enabling workspace tools.",
+        )
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

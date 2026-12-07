@@ -10,9 +10,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from typer import BadParameter
 from typer.testing import CliRunner
 
-from ghuumi.cli import _build_overrides, _load, app, main
+from ghuumi.cli import _build_overrides, _configure_agent_access, _load, app, main
+from ghuumi.core.config import GhuumiConfig
 from ghuumi.eval.benchmarks import runner
 from ghuumi.eval.benchmarks.golden import GoldenSet
 
@@ -83,6 +85,34 @@ def test_gaming_settings_sit_under_the_commands_own_flags() -> None:
     cfg = _load("qwen36", gaming=True, context=32768)
     assert cfg.backend.max_context_length == 32768  # the flag beats the gaming settings...
     assert cfg.backend.llama_server.n_cpu_moe == 18  # ...which still apply
+
+
+def test_tool_access_flags_are_consistent_on_chat_serve_and_app() -> None:
+    for command in ("chat", "serve", "app"):
+        result = CliRunner().invoke(app, [command, "--help"], env=WIDE)
+        assert result.exit_code == 0, result.output
+        for flag in ("--workspace", "--mcp-file", "--shell"):
+            assert flag in result.output
+
+
+def test_server_tool_access_requires_a_workspace_and_explicit_shell(tmp_path: Path) -> None:
+    cfg = GhuumiConfig()
+    with pytest.raises(BadParameter, match="project folder"):
+        _configure_agent_access(
+            cfg, workspace=None, mcp_file=["mcp.json"], shells=[], require_workspace=True
+        )
+
+    _configure_agent_access(
+        cfg,
+        workspace=str(tmp_path),
+        mcp_file=[],
+        shells=["PowerShell.EXE"],
+        require_workspace=True,
+    )
+    assert cfg.agent.workspace.root == str(tmp_path)
+    assert cfg.agent.workspace.allowed_shells == ["powershell"]
+    assert "run_command" in cfg.agent.enabled_tools
+    assert "run_shell" in cfg.agent.enabled_tools
 
 
 def test_chat_answers_one_question_and_exits(echo_profile: Path) -> None:

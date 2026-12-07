@@ -12,12 +12,21 @@
 ghuumi app -c qwen36 --install   # once: "Ghuumi" and "Ghuumi (gaming)" on the desktop and in the Start menu
 ghuumi app -c qwen36             # what the "Ghuumi" shortcut runs
 ghuumi app -c qwen36 --gaming    # what "Ghuumi (gaming)" runs
+ghuumi app -c qwen36 -w C:\projects\app --shell pwsh
+ghuumi app -c qwen36 -w C:\projects\app --mcp-file .\playwright.json
 ```
 
 1. **Settings.** With `--gaming`, the profile's `gaming` settings ([config](core/config.md)). Without it, `free_graphics_gb()` asks `nvidia-smi` how much graphics memory is free; below the profile's `gaming.below_free_gb` (qwen36: 21 GiB, a game is running), the gaming settings too. The log says which, and why.
 2. **Server.** If a Ghuumi server already answers on the profile's port, it is used as it is. Otherwise `OwnServer` runs one on a thread of this process, as `ghuumi serve` would; the model loads in the background while the page shows its progress.
 3. **Window.** `find_browser()` takes Microsoft Edge (on every Windows PC), else Google Chrome, and opens the page with `--app`: a window without tabs or address bar. It has its own browser profile, `~/.local/share/ghuumi/app-window`, with extensions and sync off, so it never mixes with your browsing and password managers cannot pop up in it. With neither browser, the default browser opens the page, and a message box (Windows) or Ctrl+C stops Ghuumi.
 4. **Closing.** `wait_for_window()` returns when the browser on that profile exits. Then `OwnServer.stop()` shuts down as Ctrl+C does: the model is unloaded and its memory released, in about 5 seconds. A server the app did not start keeps running.
+
+Desktop tool access is the web interface in an app window, not a separate agent.
+`_configure_agent_access` applies `--workspace`, `--shell` and `--mcp-file`
+before `OwnServer` starts. The browser receives pending actions from the same SSE
+stream and resolves them at `/v1/approvals/<id>`. When `--install` is used, the
+generated shortcut preserves those absolute workspace/MCP paths and shell
+options. Each action still asks explicitly.
 
 The shortcuts run `pythonw.exe -m ghuumi app`, which opens no console window. `log_if_windowless()` then sends all output to `runs\logs\ghuumi-app.log`, and an error also shows a message box naming that log. The icon (`~/.local/share/ghuumi/ghuumi.ico`) is drawn by `icon_bytes()`: the chat page's ◈ in the UI's colours.
 
@@ -44,7 +53,7 @@ The shortcuts run `pythonw.exe -m ghuumi app`, which opens no console window. `l
 | `OwnServer(cfg)`, `.stop()` | A uvicorn server on a daemon thread. |
 | `is_serving(url)`, `wait_until_serving(url, alive)`, `app_url(cfg)` | Is Ghuumi up at this address (`/v1/info`, never through a proxy)? |
 | `find_browser()`, `window_command(browser, url, profile)`, `window_lock(profile)`, `wait_for_window(process, profile)` | The app window. |
-| `install_shortcuts(profile, *, gaming) -> list[str]`, `shortcut_script(...)`, `profile_argument(config)` | The shortcuts, written by PowerShell's `WScript.Shell`. A profile file is stored by its absolute path. |
+| `install_shortcuts(profile, *, gaming, extra_args=None) -> list[str]`, `shortcut_script(...)`, `profile_argument(config)` | The shortcuts, written by PowerShell's `WScript.Shell`. A profile and any workspace/MCP paths are stored as quoted/absolute arguments. |
 | `icon_bytes(sizes)`, `log_if_windowless()`, `notify(message, *, error)` | Icon, log and message box. |
 
 ## Failure modes
@@ -56,6 +65,8 @@ The shortcuts run `pythonw.exe -m ghuumi app`, which opens no console window. `l
 | The window says the page cannot be reached | The model failed to load, so the server stopped; or the window outlived a crashed app. | Read `runs\logs\ghuumi-app.log` and the llama-server log it names; close the window and open Ghuumi again. |
 | Slow answers and a stuttering game | The game started after "Ghuumi" (full settings) and the card overflowed. | Close Ghuumi and use "Ghuumi (gaming)". |
 | `--install`: "Desktop shortcuts are made for Windows only" | Another operating system. | Start `ghuumi app -c PROFILE` from a launcher of your own. |
+| Tools are disabled in the app window | It connected to an already-running server that was started without `--workspace`, or the profile did not enable a tool. | Stop that server, then start `ghuumi app ... --workspace DIR` so the owned server has the requested action configuration. |
+| The API key panel opens | `server.api_key` is configured. | Enter the current key; it is stored only in this browser window's session storage. |
 
 ## Related files
 

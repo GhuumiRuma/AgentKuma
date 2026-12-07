@@ -14,7 +14,8 @@ A server is code someone else wrote, and what it returns is untrusted text.
 So an MCP tool is never read-only by default: each call shows the server, tool
 and arguments and runs only if you say yes. ``auto_approve`` lists the tools you
 trust to run unasked. Like the project-folder tools, MCP tools are withheld
-where nobody can approve (HTTP server, web UI, eval).
+where nobody can approve (plain HTTP, eval). Web and desktop use a
+request-scoped approver and force every MCP call through it.
 """
 
 from __future__ import annotations
@@ -160,8 +161,10 @@ class McpConnection:
                         self._send(reply)
                 continue
             with self._cond:
-                self._replies[message.get("id")] = message
-                self._cond.notify_all()
+                reply_id = message.get("id")
+                if isinstance(reply_id, int):
+                    self._replies[reply_id] = message
+                    self._cond.notify_all()
         with self._cond:
             self._closed = True
             self._cond.notify_all()
@@ -271,7 +274,10 @@ class McpTool(Tool):
         self.parameters = schema if isinstance(schema, dict) and schema else {"type": "object", "properties": {}}
         self.timeout_s = float(conn.config.timeout_s) + 5
         # Only what the user listed runs unasked; a server's own hints are not trusted.
-        self.read_only = self.remote_name in conn.config.auto_approve
+        self.read_only = (
+            self.remote_name in conn.config.auto_approve
+            and not conn.config.force_approval
+        )
 
     async def run(self, **kwargs: Any) -> str:
         import asyncio
@@ -280,9 +286,12 @@ class McpTool(Tool):
 
     async def prepare(self, **kwargs: Any) -> Action:
         shown = json.dumps(kwargs, ensure_ascii=False, sort_keys=True, default=str)
-        where = self.conn.config.url or f"{self.conn.config.command} {' '.join(self.conn.config.args)}"
         return Action(
-            summary=f"MCP server '{self.conn.config.name}' ({where})\ntool: {self.remote_name}\narguments: {shown}",
+            summary=(
+                f"MCP server: {self.conn.config.name}\n"
+                f"tool: {self.remote_name}\n"
+                f"arguments: {shown}"
+            ),
             apply=lambda: self.run(**kwargs),
         )
 
@@ -352,6 +361,10 @@ def load_mcp_file(path: str) -> list[McpServerConfig]:
             fields["auto_approve"] = entry["autoApprove"]
         elif "auto_approve" in entry:
             fields["auto_approve"] = entry["auto_approve"]
+        if "forceApproval" in entry:
+            fields["force_approval"] = entry["forceApproval"]
+        elif "force_approval" in entry:
+            fields["force_approval"] = entry["force_approval"]
         try:
             out.append(McpServerConfig(name=re.sub(r"[^A-Za-z0-9_-]", "_", name)[:24], **fields))
         except ValueError as exc:

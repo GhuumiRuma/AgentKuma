@@ -11,8 +11,8 @@ This file defines:
 - **`Tool`**, the base class every tool subclasses. It has a name, a description and a JSON Schema the model reads; `run()` for tools that only read; `prepare()` for tools that change things; and `safe_*` wrappers that turn every failure into text.
 - **`Action`**, a change that is ready to make: the `summary` shown to the user, and the `apply` coroutine that makes it.
 - **`ApprovalRequest`** and **`Approver`**: the question put to whoever approves (the tool, its arguments, and the summary), and the async callback that answers it.
-- **`ToolBelt`**, the tools one agent offers. It is built from `agent.enabled_tools` and withholds every tool that needs approval when there is no approver. Its `invoke()` runs one call: straight away for a read-only tool, otherwise prepare, ask, then apply or decline.
-- **`current_time`**, the reference read-only tool. **`WORKSPACE_TOOLS`** lists the five project-folder tools (`list_files`, `read_file`, `write_file`, `edit_file`, `run_command`), which are registered lazily from `workspace.py` and `commands.py`.
+- **`ToolBelt`**, the tools one agent offers. It is built from `agent.enabled_tools` and withholds every tool that needs approval when there is no approver. `with_approver()` creates a shallow request-local clone over the same tool and MCP connections without mutating the shared belt.
+- **`current_time`**, the reference read-only tool. **`WORKSPACE_TOOLS`** lists the six normal project-folder tools (`list_files`, `read_file`, `write_file`, `edit_file`, `run_command`, `scaffold_app`). `run_shell` is added only after explicit shell opt-in.
 
 `ChatAgent` (`src\ghuumi\agent\chat.py`) runs the loop. It sends `ToolBelt.specs()` with each request, runs each call the model makes through `ToolBelt.invoke()`, appends the results as `TOOL` messages, and asks the model again. It stops when the model answers in prose, or after `agent.max_tool_iterations` rounds.
 
@@ -38,7 +38,11 @@ model asks for a tool call
 ```
 
 - **Withheld, not refused.** `ToolBelt` leaves out a tool that changes anything (`read_only = False`) or works in the project folder (`needs_workspace = True`) when there is no approver. It lists such tools in `withheld`, and `ChatAgent` logs a warning. The model never sees their declarations, so it cannot ask. The folder tools are withheld even though two of them only read: without someone at the keyboard, nothing should show the folder to the model either.
-- **Who approves.** Only `ghuumi chat` passes an approver (`_approve` in `src\ghuumi\cli.py`), which shows the summary and asks `Allow this? [y/N]`. The HTTP server, the web UI, `ghuumi eval` and `ghuumi bench` pass none, so they offer only read-only tools such as `current_time`.
+- **Who approves.** Terminal chat passes `_approve`. Web and desktop chat create a random request ID and tab token, clone the shared agent with an `ApprovalBroker` approver, emit the prepared action over SSE, and wait for the one-use `/v1/approvals/<id>` decision. Evals, benchmarks and ordinary OpenAI-compatible requests pass none. The request-local clone prevents a mutable approver from leaking between clients.
+- **Shared changes are serialized.** The server's tool belts share an
+  `action_lock`; one approved shell/file/MCP action finishes before another
+  changes the same workspace or browser. Approval waiting itself does not hold
+  that lock.
 - **The summary is the contract.** `prepare()` must describe what `apply` will really do: the diff, or the exact program and folder. It must not repeat the model's own description. The user approves the summary, so a tool whose summary hides an effect breaks the safety property.
 - **Errors are text.** Timeouts, `ToolError`s and unexpected exceptions all come back as `ERROR: ...` strings the model reads and can correct, rather than exceptions that end the conversation.
 - **The caps are safety, not polish.** The loop is driven by a sampler. `agent.max_tool_iterations` bounds the rounds per message (default 10), at most 16 calls of one reply run (the rest get `NOT RUN`), each tool has a `timeout_s`, and each result is cut to `agent.workspace.max_output_chars`.
@@ -61,10 +65,10 @@ model asks for a tool call
 | `Tool.safe_prepare` | `async safe_prepare(**kwargs) -> Action \| str` | `prepare` behind the same net: an `Action`, or the `ERROR:` text. |
 | `Tool.safe_apply` | `async safe_apply(action: Action) -> str` | `action.apply()` behind the same net. |
 | `Action` | `Action(summary: str, apply: Callable[[], Awaitable[str]])` | A prepared change. |
-| `ApprovalRequest` | `ApprovalRequest(tool: str, arguments: dict, summary: str)` (frozen) | One decision for the approver. |
+| `ApprovalRequest` | `ApprovalRequest(tool: str, arguments: dict, summary: str, call_id: str \| None = None)` | One decision for the approver. `call_id` lets a web client associate the action with its tool result. |
 | `Approver` | `Callable[[ApprovalRequest], Awaitable[bool]]` | `True` applies the action; `False` declines it. |
 | `declined` | `declined(name: str) -> str` | The text the model gets on a no: `DENIED: the user declined this <name> call. Nothing was done. Do not retry it unchanged; ask the user what they want instead.` |
-| `WORKSPACE_TOOLS` | `tuple[str, ...]` | `("list_files", "read_file", "write_file", "edit_file", "run_command")`, which `ghuumi chat --workspace` adds to `agent.enabled_tools`. |
+| `WORKSPACE_TOOLS` | `tuple[str, ...]` | The six normal workspace tools added by `chat`, `serve` and `app` after `--workspace`. |
 | `CurrentTimeTool` | `class CurrentTimeTool(Tool)` | `current_time`: the local date and time, in an optional strftime `format`. |
 | `ToolBelt` | `ToolBelt(names: Sequence[str], *, workspace: WorkspaceConfig \| None = None, approver: Approver \| None = None)` | Build the tools for one agent. Duplicate names count once. Raises `RegistryError` for an unknown name, and `ConfigError` when a folder tool is offered but `workspace.root` is not set. |
 | `ToolBelt.tools` | `dict[str, Tool]` | The offered tools, by name. |
@@ -74,11 +78,16 @@ model asks for a tool call
 | `ToolBelt.specs` | `specs() -> list[dict[str, Any]]` | The declarations sent with each request. |
 | `ToolBelt.descriptions` | `descriptions() -> list[str]` | `"name: description"` lines (not used by `ChatAgent`, which sends `specs()` instead). |
 | `ToolBelt.invoke` | `async invoke(name: str, arguments: dict[str, Any]) -> str` | Run one call as in the diagram above. Never raises for tool failures. |
+| `ToolBelt.with_approver` | `with_approver(approver, *, action_lock=None, force_approval_names=()) -> ToolBelt` | Immutable request-local approver overlay. The server uses `force_approval_names` for every MCP tool so browser auto-approval cannot bypass the web decision. |
 
 ## How to use it
 
 ### Turn tools on
-In `ghuumi chat`, `--workspace DIR` turns on the five project-folder tools. See [workspace.md](workspace.md) and [commands.md](commands.md). Other tools are listed in config:
+In `ghuumi chat`, `--workspace DIR` turns on the normal project-folder tools.
+The same flag is available on `serve` and `app`; those interfaces expose them only
+after the browser tab opts in and handles approval events. See
+[workspace.md](workspace.md), [commands.md](commands.md), and
+[routes_chat.md](../server/routes_chat.md).
 
 ```yaml
 agent:
@@ -206,7 +215,7 @@ Tools in another pip package are found through the `ghuumi.tools` entry-point gr
 | `RegistryError` when the agent starts | `agent.enabled_tools` names a tool that is not registered. | Fix the name (`ghuumi info` lists tools), or install the package that provides it. |
 | `error: The <name> backend cannot call tools, and tools are enabled` | Tools enabled on `transformers` or `llamacpp`. | Use `llamacpp_server` (`-c qwen36`) or `openai_compat`, or empty `enabled_tools`. |
 | `error: The project-folder tools are enabled, but no project folder is set.` | A folder tool in `enabled_tools` in `ghuumi chat`, without `--workspace`. | Pass `--workspace DIR`, or set `agent.workspace.root`. |
-| Warning `not offering write_file, ...: they need approval, and nobody here can give it` | Changing or folder tools enabled in the server, UI, eval or bench. | Expected: only `ghuumi chat` can ask. Use it for project work. |
+| Warning `not offering write_file, ...: they need approval, and nobody here can give it` | The non-tool server agent, an eval, or a bench saw the enabled tool. | Expected on those plain paths. Start `serve`/`app` with `--workspace` and enable tools in the web tab for project work. |
 | `DENIED: the user declined this <name> call...` | You answered anything but `y`. | Expected. The model is told not to retry unchanged and to ask what you want. |
 | `ERROR: tool '<name>' timed out after Ns.` | `run`, `prepare` or `apply` exceeded `timeout_s`. | Make it faster, raise `timeout_s` carefully, or make it cancellable. |
 | `ERROR: <name> has no argument 'x'; it takes ...` or `ERROR: tool '<name>' failed: TypeError: ... unexpected keyword argument` | The model misnamed an argument. | Expected; the model retries. In a new tool, check arguments and raise `ToolError` naming the right ones. |

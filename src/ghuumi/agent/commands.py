@@ -12,6 +12,15 @@ redirections, ``&&``, wildcards or variables for a model, or for text in a file
 it read, to slip a second command into. The model has to ask for each command,
 and you approve each one.
 
+Explicit shell access
+--------------------
+``run_shell`` is separate and disabled by default. ``allowed_shells`` must name
+``powershell``, ``pwsh`` or ``cmd`` before that tool is registered. It still
+uses this module's exact approval summary, reduced environment, time limit and
+process-tree containment. A shell script is intentionally allowed to interpret
+pipelines and variables, and runs with the user's permissions rather than in a
+filesystem sandbox.
+
 Which programs
 --------------
 ``agent.workspace.allowed_commands`` lists the programs by bare name (python,
@@ -75,6 +84,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import math
 import os
 import re
@@ -92,7 +102,7 @@ from typing import IO, Any
 from ghuumi.agent.tools import Action, Tool
 from ghuumi.agent.workspace import Workspace, _within
 from ghuumi.core.config import program_name
-from ghuumi.core.errors import ToolError
+from ghuumi.core.errors import ConfigError, ToolError
 from ghuumi.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -292,6 +302,186 @@ class RunCommandTool(Tool):
         found = which(raw, path)
         if found is None:
             raise ToolError(f"'{raw}' is allowed, but it was not found on PATH. Is it installed?")
+        return found
+
+
+class RunShellTool(Tool):
+    """Runs an explicitly enabled shell script in the project folder."""
+
+    name = "run_shell"
+    read_only = False
+    needs_workspace = True
+
+    def __init__(self, workspace: Workspace) -> None:
+        self.workspace = workspace
+        config = workspace.config
+        self.allowed = list(config.allowed_shells)
+        if not self.allowed:
+            raise ConfigError(
+                "run_shell is enabled, but no shell is allowed.",
+                hint="Pass --shell powershell, --shell pwsh or --shell cmd.",
+            )
+        self.limit_s = config.command_timeout_s
+        self.timeout_s = config.command_timeout_s + 30
+        shells = ", ".join(self.allowed) or "none"
+        self.description = (
+            "Run a PowerShell or Windows Command Prompt script in the project folder and "
+            "return its exit code and combined output. Shells are opt-in; use run_command "
+            "for ordinary argv commands. Set shell, provide the exact script, and prefer "
+            "non-interactive operations. An approved script runs with the user's permissions, "
+            "can access paths outside the project, use the network, and start programs. "
+            f"Enabled shells: {shells}. Each call stops after {self.limit_s}s. The user "
+            "approves the exact script, interpreter and folder before it runs."
+        )
+        self.parameters = {
+            "type": "object",
+            "properties": {
+                "shell": {
+                    "type": "string",
+                    "enum": self.allowed,
+                    "description": "The explicitly configured shell interpreter.",
+                },
+                "script": {
+                    "type": "string",
+                    "description": "The exact PowerShell or Command Prompt script to run.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Folder to run in, relative to the project folder; default '.'.",
+                },
+                "timeout_s": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": self.limit_s,
+                    "description": f"Stop after this many seconds; default {self.limit_s}.",
+                },
+            },
+            "required": ["shell", "script"],
+        }
+
+    async def run(self, **kwargs: Any) -> str:
+        raise ToolError("run_shell runs only through prepare() and the user's approval.")
+
+    async def prepare(self, **kwargs: Any) -> Action:
+        unknown = sorted(set(kwargs) - set(self.parameters["properties"]))
+        if unknown:
+            raise ToolError(
+                f"run_shell has no argument {', '.join(map(repr, unknown))}; "
+                "it takes shell, script, cwd, timeout_s."
+            )
+        shell = str(kwargs.get("shell") or "").strip().lower()
+        if shell not in self.allowed:
+            requested = shell or "none"
+            raise ToolError(
+                f"'{requested}' is not an enabled shell. Enabled: "
+                f"{', '.join(self.allowed) or 'none'}; configure agent.workspace.allowed_shells."
+            )
+        raw_script = kwargs.get("script")
+        if not isinstance(raw_script, str) or not raw_script.strip():
+            raise ToolError("script must be a non-empty string.")
+        if "\x00" in raw_script:
+            raise ToolError("script contains a NUL character.")
+        if len(raw_script) > _MAX_COMMAND_CHARS:
+            raise ToolError(f"script is too long (at most {_MAX_COMMAND_CHARS} characters).")
+        if shell == "cmd" and len(raw_script) > _MAX_BATCH_CHARS:
+            raise ToolError(
+                f"Command Prompt scripts are limited to {_MAX_BATCH_CHARS} characters."
+            )
+
+        raw_cwd = "." if kwargs.get("cwd") in (None, "") else kwargs["cwd"]
+        cwd, cwd_shown = self.workspace.resolve(raw_cwd)
+        if not cwd.is_dir():
+            raise ToolError(f"cwd '{cwd_shown}' is not a folder in the project.")
+        limit = self.limit_s
+        value = kwargs.get("timeout_s")
+        if value is not None:
+            if isinstance(value, str) and value.strip().isdigit():
+                value = int(value)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or (isinstance(value, float) and not math.isfinite(value))
+                or value < 1
+            ):
+                raise ToolError("timeout_s must be a number of seconds, at least 1.")
+            limit = min(int(value), self.limit_s)
+
+        env = build_env(self.workspace.root)
+        program = self._interpreter(shell, env["PATH"])
+        args = self._arguments(shell, raw_script)
+        full = [str(program), *args]
+        where = "." if cwd_shown == "." else cwd_shown
+        shown = display_command(full)
+        summary = "\n".join(
+            [
+                f"$ {shown}",
+                f"shell:   {shell}",
+                f"script:  {json.dumps(raw_script, ensure_ascii=False)}",
+                f"folder:  {where}  ({cwd})",
+                f"interpreter: {program}",
+                "permission: runs with your user permissions; can access other folders "
+                "and the network",
+                f"stops after {limit}s, {_stopped_with()}",
+            ]
+        )
+
+        def check() -> None:
+            changed = (
+                "Not run: the folder or the shell interpreter changed after you approved the script"
+            )
+            try:
+                again, _ = self.workspace.resolve(raw_cwd)
+                same = (
+                    again == cwd
+                    and again.is_dir()
+                    and self._interpreter(shell, env["PATH"]) == program
+                )
+            except ToolError as exc:
+                raise ToolError(f"{changed}: {exc}") from exc
+            if not same:
+                raise ToolError(f"{changed}.")
+
+        async def apply() -> str:
+            cancel = threading.Event()
+            try:
+                outcome = await asyncio.to_thread(
+                    _run,
+                    full,
+                    cwd,
+                    env,
+                    limit,
+                    cancel,
+                    self.workspace.config.max_output_chars,
+                    check,
+                )
+            except BaseException:
+                cancel.set()
+                raise
+            return _report(outcome, shown, where, limit)
+
+        return Action(summary, apply)
+
+    @staticmethod
+    def _arguments(shell: str, script: str) -> list[str]:
+        if shell == "cmd":
+            return ["/d", "/s", "/c", script]
+        return ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
+
+    @staticmethod
+    def _interpreter(shell: str, path: str) -> Path:
+        if shell == "cmd" and os.name != "nt":
+            raise ToolError("Command Prompt (cmd) is available on Windows only.")
+        name = {
+            "cmd": "cmd.exe",
+            "powershell": "powershell.exe" if os.name == "nt" else "powershell",
+            "pwsh": "pwsh.exe" if os.name == "nt" else "pwsh",
+        }[shell]
+        found = which(name, path)
+        if found is None:
+            raise ToolError(
+                f"Shell '{shell}' is enabled, but '{name}' was not found on PATH. "
+                "Install it or choose an available shell."
+            )
         return found
 
 

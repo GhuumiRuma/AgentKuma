@@ -22,7 +22,10 @@ See [the academic guide](../../../ACADEMIC.md).
 - **Commands.** `app` (a `typer.Typer`) has six commands: `serve`, `chat`, `info`, `config`, `train` and `eval`. The `bench` sub-app adds `list`, `run`, `report` and `compare`; the `distill` sub-app adds `build` and `gold`.
 - **Config loading.** Every command that needs a configuration builds it the same way: `_load(config, **flags)` calls `load_config(config, overrides=_build_overrides(**flags))`. `chat`'s generation flags are the exception: they travel with each message instead (invariant 4).
 - **The REPL.** `chat` runs `_chat_loop`. It streams reasoning dimmed under `thinking…`, then the answer, then a token count. The answer goes back into the history, along with any tool calls and results from that turn; thoughts never do. Both print through `_printable`, because the model can repeat what a file or a command's output told it to. A control character such as an escape sequence shows as `\x1b` instead of steering the terminal.
-- **The project folder.** `chat --workspace DIR` lets the model list, read, create and edit files in `DIR` and run allowed programs there. Before each change and each command, `_approve` shows exactly what will happen and waits for `y`. Listing and reading run without asking.
+- **The project folder.** `chat`, `serve` and `app` accept `--workspace DIR`.
+  Terminal chat approves in Rich; web and desktop send approval events to the
+  same-origin UI. `--shell powershell|pwsh|cmd` separately opts in to
+  `run_shell`, and `--mcp-file` adds MCP servers such as Playwright.
 - **The entry point.** `main()` is the installed console script (`pyproject.toml`: `ghuumi = "ghuumi.cli:main"`).
   - It forces UTF-8 on stdout and stderr (`ensure_utf8_streams()`), then runs `app()`.
   - It turns any `GhuumiError` into `error:`/`hint:` lines and exit code 1.
@@ -66,7 +69,10 @@ argv ──► Typer parses argv and checks option types and bounds
 
    `chat` and `bench run` both have `-t`, `--max-tokens`, `--think/--no-think` and `--thinking-budget`, but neither writes them into the config. `chat` sends them with each message (invariant 4), and `bench run` puts them into `BenchSettings` (see [Benchmarks](#benchmarks-ghuumi-bench)).
 
-   `chat --workspace` is the one config flag outside this mapping. It adds the project-folder tools to the `agent.enabled_tools` that the profile already resolved, which a nested override would replace. So `chat` sets `agent.workspace.root` and extends `agent.enabled_tools` on the loaded config.
+   `--workspace`, `--mcp-file` and `--shell` are access flags outside this
+   mapping. `_configure_agent_access` applies the same controls to `chat`,
+   `serve` and `app`: it sets `workspace.root`, extends rather than replaces
+   enabled tools, and only adds `run_shell` when a shell was explicitly named.
 
 4. **On `chat`, flags beat both presets.**
    - `ChatAgent.resolve_params` merges `generation` < `thinking_mode` < per-request overrides. `thinking_mode` applies only when thinking resolves on.
@@ -82,7 +88,11 @@ argv ──► Typer parses argv and checks option types and bounds
    - **Only the flags you give override.** The rest of the preset still applies, e.g. `thinking_mode`'s `top_p` and `presence_penalty`.
    - **`bench run` passes its flags the same way,** through `BenchSettings`, so they win there too.
 
-5. **Only `chat` can approve.** It is the one command that passes an approver (`_approve`) to `ChatAgent`. `serve`, `eval` and `bench run` build theirs without one. There, `ToolBelt` withholds every tool that changes something or works in the project folder, and logs `not offering <names>: they need approval, and nobody here can give it`. Changes and commands are never made unasked.
+5. **Every side effect still needs a person.** `chat` uses `_approve`.
+   `serve` and `app` expose a request-scoped approval broker only to a streaming,
+   same-origin tab with a random client token. `eval` and `bench` still build
+   without an approver. Ordinary OpenAI requests never opt in merely because
+   workspace tools are configured.
 
 ## Public API
 
@@ -96,9 +106,9 @@ The signatures show the CLI defaults. In Python, the real defaults are `typer.Op
 | `curriculum_app` | `typer.Typer(help="Study one area at a time: collect references for it and measure it, repeatably.", no_args_is_help=True)` | Mounted as `ghuumi curriculum`. |
 | `console` | `Console()` | Module-level Rich console on stdout. All command output goes here, including the `error:` and `hint:` lines. Log records go to stderr. |
 | `CONTEXT_HELP` | `str` | The help text shared by every `--context`. |
-| `serve` | `serve(config: str = None, backend: str = None, model: str = None, device: str = None, adapter: str = None, context: int = None, host: str = None, port: int = None, log_level: str = None, gaming: bool = False) -> None` | `ghuumi serve`: prints the banner, then calls `ghuumi.server.app.run(cfg)`, which blocks. |
-| `desktop_app` | `desktop_app(config: str = None, gaming: bool = False, install: bool = False) -> None` | `ghuumi app`: with `--install`, `desktop.install_shortcuts(...)`; otherwise `desktop.settings_for(...)`, then `desktop.run_app(cfg)`. With no console, an error also shows `desktop.notify(...)`. |
-| `chat` | `chat(config: str = None, backend: str = None, model: str = None, device: str = None, adapter: str = None, context: int = None, temperature: float = None, max_tokens: int = None, think: bool = None, thinking_budget: int = None, prompt: str = None, workspace: str = None) -> None` | `ghuumi chat`: builds the config from the backend flags, then runs `asyncio.run(_chat_loop(cfg, prompt, overrides))` inside `_exit_cleanly_on_signals()`. `overrides` holds the four generation flags. `workspace` sets `agent.workspace.root` and adds `WORKSPACE_TOOLS` to `agent.enabled_tools`. |
+| `serve` | `serve(..., workspace: str = None, mcp_file: list[str] = None, shell: list[str] = None) -> None` | Starts the API/UI and configures the request-scoped workspace/MCP/shell access. |
+| `desktop_app` | `desktop_app(..., workspace=None, mcp_file=None, shell=None, install=False) -> None` | Starts the same web approval flow in an app window; installed shortcuts preserve the access options. |
+| `chat` | `chat(..., workspace=None, mcp_file=None, shell=None) -> None` | Builds the terminal agent and Rich approver. `workspace` enables normal project tools; `shell` separately enables `run_shell`. |
 | `info` | `info() -> None` | `ghuumi info`: versions, registered components, profiles, optional packages and CUDA devices. |
 | `show_config` | `show_config(config: str = None, backend: str = None, model: str = None) -> None` | `ghuumi config`: prints `Panel(cfg.dump_yaml(), title="resolved configuration")`. |
 | `learn` | `learn(topic: str, source: Path, version: str, output: Path) -> None` | `ghuumi learn TOPIC`. When `source` is a folder, it calls `_learn_folder`. Otherwise it reads `source` (`read_local_text`), builds a `KnowledgePack` whose `source` is the file's name, and writes it with `save_pack`, which never overwrites. Invalid input raises `ConfigError` `Cannot create knowledge pack <output>: <field>: <reason>`. See [knowledge.md](agent/knowledge.md). |
@@ -143,6 +153,19 @@ The examples are PowerShell, run from the repo root with the venv active; otherw
 | `ghuumi distill build\|gold` | Build training data from a teacher model's graded answers (knowledge distillation). | No. It reads GSM8K from the Hugging Face cache, downloading it on first use. |
 | `ghuumi curriculum run PHASE` | Collect open-access references for a phase's topics, then measure it with its benchmarks; a repeat only does what is missing. | Yes, unless `--no-measure`. |
 
+### Approved tool access
+
+```powershell
+ghuumi chat  -c qwen36 -w C:\projects\app --shell powershell --mcp-file .\playwright.json
+ghuumi serve -c qwen36 -w C:\projects\app --shell pwsh        --mcp-file .\playwright.json
+ghuumi app   -c qwen36 -w C:\projects\app --shell cmd         --mcp-file .\playwright.json
+```
+
+`serve` and `app` require a workspace when an MCP file is supplied. This keeps
+web action access explicitly tied to a project. If the server binds beyond
+loopback, configuration must also set `server.api_key`; otherwise `create_app`
+refuses to start. The browser/desktop UI accepts the key for the tab session.
+
 ### Options
 
 Quoted text is the option's `--help` string. A dash means the option has none.
@@ -163,7 +186,9 @@ Quoted text is the option's `--help` string. A dash means the option has none.
 | `--think/--no-think` | `chat` | per message | "Force reasoning on or off (default: profile)." |
 | `--thinking-budget` | `chat` | per message | "Max thinking tokens before answering." `x>=0`. |
 | `-q, --prompt` | `chat` | — | "Answer one question and exit." |
-| `-w, --workspace` | `chat` | `agent.workspace.root`, `agent.enabled_tools` | "Project folder the agent may work in: list, read, create and edit files there, and run allowed programs (agent.workspace.allowed_commands). It shows you each change and command first, and does it only if you answer y." The folder must exist. It may not be a whole drive, contain your home folder, or lie inside a `.git` folder. |
+| `-w, --workspace` | `chat`, `serve`, `app` | `agent.workspace.root`, `agent.enabled_tools` | Explicit project folder. Required for web/desktop MCP access. |
+| `--mcp-file` | `chat`, `serve`, `app` | `agent.mcp_servers` | Repeatable common MCP JSON file. Serve/app require a configured workspace; web/desktop force per-call approval. |
+| `--shell` | `chat`, `serve`, `app` | `workspace.allowed_shells`, adds `run_shell` | Repeat `--shell powershell`, `--shell pwsh` or `--shell cmd`; otherwise shells stay off. |
 | `-s, --suite` | `eval` | — | Default `smoke`. "smoke \| speed \| jsonl file path". |
 | `-o, --output` | `eval`, `learn` | — | `eval`: "Write results to this JSON file." `learn`: "New knowledge pack JSON file; for a folder, a new index file such as godot.sqlite." Required by `learn`; its folder must exist, and an existing file is never replaced. |
 | `TOPIC` (argument) | `learn` | — | Required. "Language, framework or platform to learn." |
@@ -251,9 +276,13 @@ you ›
 - **On Linux and macOS, closing the terminal or a `kill` exits 129 or 143** with no message, after the same cleanup as Ctrl+C. A running command is stopped first, with everything it started (on macOS, except programs that detached themselves). `kill -9` cannot be caught: it leaves a running command to finish on its own.
 - **A `GhuumiError` during a turn ends the whole session** with `error:`/`hint:` and exit 1. For example, `agent.memory_policy: none` refuses a history over the budget. The loop has no per-turn recovery, and the history is not saved.
 
-### Let it work in a project folder: `ghuumi chat --workspace`
+### Let it work in a project folder
 
-`--workspace DIR` (`-w`) offers the model five tools that work only inside `DIR`: `list_files`, `read_file`, `write_file`, `edit_file` and `run_command`. Listing and reading run at once. Every change and every command first shows you exactly what will happen, and runs only if you answer `y`:
+`--workspace DIR` (`-w`) offers the normal project tools (`list_files`,
+`read_file`, `write_file`, `edit_file`, `run_command`, `scaffold_app`) in
+terminal, web and desktop. Listing and reading run at once. Every change and
+every command shows exactly what will happen and waits for approval. Terminal
+uses `y`; web and desktop use an action card:
 
 - **a new file:** its path, line count and whole content, as a diff against nothing;
 - **an edit:** a unified diff;
@@ -264,6 +293,8 @@ With a real model you ask in plain words, and the model decides which calls to m
 ```powershell
 New-Item -ItemType Directory C:\projects\hello-node -Force | Out-Null
 ghuumi chat -c qwen36 --workspace C:\projects\hello-node
+ghuumi serve -c qwen36 --workspace C:\projects\hello-node
+ghuumi app -c qwen36 --workspace C:\projects\hello-node
 # you › Create a hello-world Node script and run it.
 ```
 

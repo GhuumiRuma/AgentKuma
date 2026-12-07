@@ -1,6 +1,8 @@
 # `ui\index.html`
 
-> The static 142-line shell of the web UI. It declares every element `ui\app.js` drives, the text shown before the first status poll (or for good, if the script fails), and the load order. No template engine and no build: the server returns this file as-is at `/`.
+> The static shell of the web UI. It declares the chat, model controls, API-key
+> control, tool opt-in and request approval card. No template engine and no
+> build: the server returns this file as-is at `/`.
 
 **Read this when:**
 - you add, rename or remove a control, panel, stat or button;
@@ -26,6 +28,15 @@ to `/education`, the per-area benchmark bars ([page](education.html.md)). It is 
 - lays out two columns inside `#app` (line 11):
   - `aside#sidebar` (14–101) holds the brand and version, then the panels **Status**, **Last response**, **Thinking**, **Decoding**, **System prompt** and **Model**, then a footer with **Clear conversation** and **API docs ↗**;
   - `main#main` (104–137) holds `#messages`, which contains a static empty state, then `#composer`: the message box, a bar with the **Think** pill, Send and Stop, and the hint line.
+
+The action-aware shell adds:
+
+- `#auth-panel` / `#api-key`, shown only when `/v1/info` says the server
+  requires a key;
+- `#tool-panel`, `#enable-tools`, `#tool-workspace`, `#tool-list` and
+  `#tool-errors`, populated from the safe `tool_access` metadata;
+- `#approval-panel`, whose summary and output are written with `textContent`;
+  native **Deny** and **Approve** buttons expose explicit keyboard actions.
 
 What v0.2 changed (`git --no-pager diff ui\index.html`):
 
@@ -57,7 +68,9 @@ The UI must be served by a Python process with no Node toolchain, work offline, 
 
 ## Mental model (DOM contract)
 
-Three files share names, and nothing checks them: no build, no types, no browser test. The suite only checks that `/`, `/static/app.js` and `/static/styles.css` are served with the right content types.
+The three UI files share DOM ids without a compiler. The Python suite checks
+their MIME types and the live approval API; `node --check` and the design
+detector are the lightweight checks for the browser client.
 
 1. **Ids are `app.js`'s contract.** The file declares 38 ids, and `app.js` looks up 33 of them by name with `$()`. The other five exist for layout only: `#app`, `#sidebar`, `#main` and `#composer` are styled by id, and `#model-facts` is used by neither file (`.kv` styles it).
 2. **Four classes are part of `app.js`'s contract too, not just styling.**
