@@ -413,6 +413,19 @@ def _exit_cleanly_on_signals() -> Iterator[None]:
 
 async def _approve(request: Any) -> bool:
     """Show exactly what a tool call will do, and ask. Anything but yes is no."""
+    _show_approval(request)
+    _discard_type_ahead()
+    try:
+        # Blocking on purpose: nothing else may run while you decide.
+        answer = console.input(escape("Allow this? [y/N] "))
+    except (EOFError, KeyboardInterrupt):  # no one to answer: the safe answer is no
+        console.print()
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _show_approval(request: Any, *, title: str | None = None) -> None:
+    """Render one prepared action without making it run."""
     from rich.text import Text
 
     body = Text()
@@ -428,16 +441,8 @@ async def _approve(request: Any) -> bool:
             style = "bold"  # so a long command that wraps cannot pass for the lines below it
         body.append(line + "\n", style=style)
     body.rstrip()
-    console.print(Panel(body, title=f"[bold]{escape(request.tool)}[/]", title_align="left",
+    console.print(Panel(body, title=f"[bold]{escape(title or request.tool)}[/]", title_align="left",
                         border_style="yellow"))
-    _discard_type_ahead()
-    try:
-        # Blocking on purpose: nothing else may run while you decide.
-        answer = console.input(escape("Allow this? [y/N] "))
-    except (EOFError, KeyboardInterrupt):  # no one to answer: the safe answer is no
-        console.print()
-        return False
-    return answer.strip().lower() in ("y", "yes")
 
 
 def _discard_type_ahead() -> None:
@@ -472,14 +477,23 @@ async def _chat_loop(cfg: Any, single_prompt: str | None, overrides: dict[str, A
     from rich.text import Text
 
     from ghuumi.agent.chat import ChatAgent
+    from ghuumi.agent.slash import SlashCommandError, SlashSession, parse_slash_command
     from ghuumi.core.registry import BACKENDS
     from ghuumi.core.types import Message
+
+    commands = SlashSession()
+
+    async def approve(request: Any) -> bool:
+        if not commands.auto_approve:
+            return await _approve(request)
+        _show_approval(request, title=f"{request.tool} - YOLO auto-approved")
+        return True
 
     with console.status(f"[cyan]loading {cfg.backend.model}…", spinner="dots"):
         backend = BACKENDS.create(cfg.backend.name, cfg.backend)
         # Before load: a bad knowledge pack, tool name or project folder fails
         # with nothing to release. The terminal can ask, so it is the approver.
-        agent = ChatAgent(backend, cfg, approver=_approve)
+        agent = ChatAgent(backend, cfg, approver=approve)
         await backend.load()
 
     info = backend.info()
@@ -544,10 +558,26 @@ async def _chat_loop(cfg: Any, single_prompt: str | None, overrides: dict[str, A
 
     try:
         if single_prompt:
+            try:
+                invocation = parse_slash_command(single_prompt, passthrough=("/tool",))
+            except SlashCommandError as exc:
+                console.print(f"[red]{escape(str(exc))}[/]")
+                return
+            if invocation is not None:
+                try:
+                    result = commands.run(invocation)
+                except SlashCommandError as exc:
+                    console.print(f"[red]{escape(str(exc))}[/]")
+                    return
+                if result.message:
+                    console.print(Text(result.message, style="yellow" if commands.auto_approve else "dim"))
+                return
             await ask(single_prompt)
             return
 
-        console.print("[dim]Type your message. /reset clears history, /exit quits.[/]\n")
+        console.print(
+            "[dim]Type your message. /help lists commands, /reset clears history, /exit quits.[/]\n"
+        )
         while True:
             try:
                 question = console.input("[bold cyan]you ›[/] ").strip()
@@ -555,11 +585,24 @@ async def _chat_loop(cfg: Any, single_prompt: str | None, overrides: dict[str, A
                 break
             if not question:
                 continue
-            if question in ("/exit", "/quit"):
-                break
-            if question == "/reset":
-                history.clear()
-                console.print("[dim]history cleared[/]")
+            try:
+                invocation = parse_slash_command(question, passthrough=("/tool",))
+            except SlashCommandError as exc:
+                console.print(f"[red]{escape(str(exc))}[/]")
+                continue
+            if invocation is not None:
+                try:
+                    result = commands.run(invocation)
+                except SlashCommandError as exc:
+                    console.print(f"[red]{escape(str(exc))}[/]")
+                    continue
+                if result.action == "exit":
+                    break
+                if result.action == "reset":
+                    history.clear()
+                if result.message:
+                    style = "yellow" if result.action == "yolo" and result.auto_approve else "dim"
+                    console.print(Text(result.message, style=style))
                 continue
             await ask(question)
     finally:

@@ -148,6 +148,13 @@ repositories discovered under that configured root, attach files/issues/PRs as
 untrusted context, request inline continuations, apply generated code through the
 same diff approval flow, and maintain named/exportable chats in browser storage.
 
+Interactive chat also understands slash commands. `/help` lists them, `/reset`
+clears history, and `/yolo` toggles per-session auto-approval. YOLO is off on
+every fresh terminal session or browser tab: it does not enable tools, expand the
+workspace or command allowlist, or persist in config. Use `/yolo off` to restore
+the normal approval flow. Actions and commands still run with your permissions,
+so treat YOLO as a convenience for trusted, reviewed work rather than a sandbox.
+
 ### Shell commands and Playwright
 
 `run_command` remains an argv-only runner: it does not send commands through a
@@ -333,7 +340,7 @@ scripts/       setup.ps1 (install), verify.ps1 (layered self-check),
                get-llama-server.ps1 (inference engine), check_graders.py (grader proof),
                overnight.ps1 (frees the GPU and runs a long job while you sleep)
 docs/howto/    a page for every source file
-tests/         pytest suite (1516 tests), runs with no GPU in under a minute
+tests/         pytest suite (1519 tests), runs with no GPU in under a minute
 ```
 
 ## Requirements

@@ -79,6 +79,9 @@ class ChatCompletionRequest(BaseModel):
     # are resolved by the server and appended to a user message, never to the
     # privileged system prompt.
     references: list[ChatReferenceIn] = Field(default_factory=list, max_length=12)
+    # Session opt-in used by the UI's /yolo command. It has an effect only when
+    # enable_tools is true, and never adds tools to an otherwise tool-free chat.
+    auto_approve_tools: bool = False
 
     max_tokens: int | None = Field(default=None, ge=1)
     max_completion_tokens: int | None = Field(default=None, ge=1)  # newer OpenAI alias

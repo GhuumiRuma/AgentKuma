@@ -18,16 +18,21 @@
 
 - keeps the active conversation in `state.messages` and named sessions,
   references and workspace IDs in `localStorage["ghuumi.sessions"]` (the old
-  `ghuumi.messages` key is migrated once);
+  `ghuumi.messages` key is migrated once; local command notices and YOLO state
+  remain page-only);
 - sends every turn to `POST /v1/chat/completions` with `stream: true` and parses the Server-Sent Events itself;
 - shows thoughts (`delta.reasoning_content`) in a collapsible **Thinking…** panel above the answer. The answer (`delta.content`) renders as escape-first markdown;
 - turns the Think pill, the thinking-budget slider and **Use the model's tuned settings** into request fields;
+- intercepts slash commands before sending text to the model, and offers a
+  keyboard-operable command list sourced from `/v1/info`;
 - copies the stats object `ghuumi` from the final frame into the **Last response** panel and the reply's footer line;
 - polls `GET /v1/info` every 4 s for status, model facts and the profile's sampling defaults;
 - hot-swaps the backend through `POST /v1/backend`.
 - when the **Agent tools** checkbox is on, sends `enable_tools: true` and a
-  cryptographically random in-memory page token; renders a pending action from its exact
-  server summary and resolves it through `POST /v1/approvals/<id>`;
+  cryptographically random in-memory page token; sends the page-local
+  `auto_approve_tools` choice, renders a pending or YOLO auto-approved action
+  from its exact server summary, and resolves normal actions through
+  `POST /v1/approvals/<id>`;
 - sends a session-only bearer key when the server requires one.
 
 The integration client now also:
@@ -81,7 +86,7 @@ The v0.2 decisions, and the problem each one solves:
   sliders)          ▼
                  state { messages, think, thinkTouched, controlsReady, info, streaming, controller }
                     │
- send() ──► POST /v1/chat/completions  {messages, stream, enable_tools, ...requestSettings()}
+ send() ──► POST /v1/chat/completions  {messages, stream, enable_tools, auto_approve_tools, ...requestSettings()}
                     │                  X-Ghuumi-Client: random per-tab token
                     │
    SSE: role ─► approval_required ─► approval_status/tool_result ─► content ─► finish
@@ -94,13 +99,16 @@ The v0.2 decisions, and the problem each one solves:
 
 Hold five ideas:
 
-1. **`state` (lines 35–43) is the only model.** `state.messages` is the conversation. `renderAll()` rebuilds `#messages` from it after every change. During a stream, a single live bubble is patched in place instead; `renderAll()` replaces it when the stream ends.
+1. **`state` is the only model.** `state.messages` is the conversation. `renderAll()` rebuilds `#messages` from it after every change. During a stream, a single live bubble is patched in place instead; `renderAll()` replaces it when the stream ends. `state.yolo` and `state.commandIndex` exist only in page memory.
 2. **Stored messages have three shapes.**
    - User: `{role: "user", content}`.
    - Assistant: `{role: "assistant", content, meta, reasoning?, thinkingMs?, note?}`.
    - Error: `{role: "error", content}`, markdown that begins `**Request failed:**`.
+   - Local command notice: `{role: "command", content}`. It is rendered in a
+     command bubble but neither sent to the model nor persisted, so a stale
+     YOLO notice cannot survive a reload.
    - Only user and assistant messages with non-empty `content` are sent back, reduced to `{role, content}`.
-3. **The server decides sampling unless told otherwise.** With tuned settings on, the request carries only `thinking` and perhaps `thinking_budget`. The server resolves the rest from its profile.
+3. **The server decides sampling unless told otherwise.** With tuned settings on, the request omits sampling choices; the server resolves them from its profile.
 4. **`syncControls()` is the single place where control state becomes DOM state.** Every control handler calls it, and so does every poll.
 5. **Status is polled, not pushed.** Status, facts, the backend list and the initial Think state all come from `/v1/info`.
 
@@ -121,7 +129,7 @@ Hold five ideas:
 | 135 | `renderAll()` | Rebuilds `#messages`. With no messages it writes the empty state and three suggestion chips. User text is escaped with `\n` → `<br>` (no markdown); error rows are markdown. | `wireChips`, `wireCopy`, `scrollToBottom` |
 | 160 | `scrollToBottom()` | Scrolls instantly to the end | `#messages` |
 | 169 | `isNearBottom(el, slack)` | Auto-scroll test; defaults to `#messages` and 120 px | — |
-| 173 | `persist()` | Saves the last 100 messages. On failure it retries without `reasoning`, then gives up silently. | `localStorage` |
+| 173 | `persist()` | Saves the last 100 non-command messages. On failure it retries without `reasoning`, then gives up silently. | `localStorage` |
 | 188 | `wireChips()` | Chip click → copy the chip text into `#input` → `send()` | `.chip` |
 | 197 | `wireCopy()` | Code-block copy buttons; the label reads "copied" for 1.2 s | `navigator.clipboard` |
 | 209 | `send()` | One turn: payload, live bubble, fetch, SSE loop, save | nearly everything |
@@ -144,7 +152,8 @@ Hold five ideas:
 4. **Request.** `fetch` uses a fresh `AbortController`, JSON content type, an
    `Authorization` bearer header when configured, and the same random
    `X-Ghuumi-Client` token for the turn and its approval POSTs. The body adds
-   `enable_tools` from the tool checkbox.
+   `enable_tools` from the tool checkbox and `auto_approve_tools` from the
+   current slash-command state. The latter is inert while tools are off.
 5. **HTTP errors (299–302).** Throw the body's `error.message`, or `HTTP <status>` when there is none.
 6. **Read loop (308–356).**
    - `TextDecoder.decode(value, {stream: true})` keeps a multi-byte character that is split across network chunks intact.
@@ -159,6 +168,7 @@ Hold five ideas:
 | Frame content | Effect in `send()` |
 |---|---|
 | `ghuumi.event = "approval_required"` | show the exact summary as text; the safe Deny button gets focus |
+| `ghuumi.event = "approval_auto_approved"` | show the exact summary and an **Action auto-approved by YOLO** audit state; there is no approval ID |
 | `ghuumi.event = "approval_status"` | pending → running/denied/expired |
 | `ghuumi.event = "tool_result"` | completed/failed/denied with `textContent` output |
 | `{"error": {message, type, hint}}` (in-band, after headers were sent) | throw → error row; `hint` is dropped |
@@ -169,6 +179,30 @@ Hold five ideas:
 | `ghuumi` (finish frame only) | `updateStats()`, `thinkingMs`, meta line |
 
 The parser relies on Ghuumi's own framing: `\n\n` separators and exactly one single-line `data:` per frame (`frame()` inside `_stream_sse`, `src\ghuumi\server\routes_chat.py`). That is not SSE in general. Use a full SSE parser before pointing this code at another server.
+
+### Slash commands
+
+Typing `/` opens `#command-menu`, filtered from the `slash_commands` metadata in
+`GET /v1/info`, with a built-in fallback before the first poll. Arrow keys move
+the selection, Tab completes it, Enter completes a partial name or submits an
+exact command, and Escape closes it. The textarea owns the combobox/listbox ARIA
+links and active-descendant id.
+
+`handleSlashCommand()` intercepts commands before it appends a user turn:
+
+- `/help` (`/?`) renders a local list;
+- `/reset` (`/clear`) clears conversation history but leaves the tool policy
+  alone;
+- `/yolo` toggles page-local auto-approval; `on`, `off` and `status` are
+  explicit forms;
+- unknown slash text becomes a local error and directs the user to `/help`;
+- `/tool` is passed through for the echo backend's scripted diagnostic calls.
+
+`/yolo` never ticks `#enable-tools`. It can be on while tools are disabled, but
+the server ignores auto-approval in that case. With tools enabled, the exact
+prepared action is still rendered in the audit card before the normal
+`tool_result` arrives. `/yolo off` restores approval events for later turns.
+Reloading starts with YOLO off and a new client token.
 
 ### The thinking panel
 

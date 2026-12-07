@@ -291,7 +291,8 @@ each request. `llamacpp_server` and `openai_compat` return the model's calls,
 runs each call and sends the result back, for at most
 `agent.max_tool_iterations` rounds per message.
 
-- **A call does nothing by itself.** A tool that would change something first returns an `Action`: the path and a unified diff, or the exact command line, its folder and its time limit. `ToolBelt` shows it to an approver and applies it only on yes. Listing and reading need no approval.
+- **A call does nothing by itself.** A tool that would change something first returns an `Action`: the path and a unified diff, or the exact command line, its folder and its time limit. `ToolBelt` shows it to an approver and applies it only on yes. Listing and reading need no approval. The session-local `/yolo` command replaces the human wait with an explicit auto-approver after `Action` has still been prepared; the exact action remains visible in the terminal or web audit card.
+- **YOLO does not grant capabilities.** It is off in every new terminal session and browser tab. It neither enables tools nor broadens the workspace, command allowlist or shell opt-in, and its web request still requires `enable_tools`, a trusted same-origin client and streaming approval events. The normal policy returns with `/yolo off`.
 - **No approver, no such tools.** Terminal, web and desktop supply a request-local
   approver. Plain server API calls, `eval` and `bench` do not, so every tool that
   changes something or uses the project folder is withheld there.

@@ -34,9 +34,13 @@ The action-aware shell adds:
 - `#auth-panel` / `#api-key`, shown only when `/v1/info` says the server
   requires a key;
 - `#tool-panel`, `#enable-tools`, `#tool-workspace`, `#tool-list` and
-  `#tool-errors`, populated from the safe `tool_access` metadata;
+  `#tool-errors`, populated from the safe `tool_access` metadata, plus
+  `#tool-command-status`, which keeps the current YOLO policy visible;
 - `#approval-panel`, whose summary and output are written with `textContent`;
-  native **Deny** and **Approve** buttons expose explicit keyboard actions.
+  native **Deny** and **Approve** buttons expose explicit keyboard actions. The
+  same card renders `approval_auto_approved` audit events without the buttons.
+- `#command-menu`, an absolutely positioned listbox above the composer, and
+  `#yolo-badge`, a persistent warning beside **Think** while auto-approval is on.
 - `#sidebar-toggle`, `#sidebar-close` and `#sidebar-backdrop`, which expose the
   sidebar (including tool opt-in and API-key controls) at narrow widths.
 
@@ -58,6 +62,7 @@ What v0.2 changed (`git --no-pager diff ui\index.html`):
 | **Decoding** gained **Use the model's tuned settings** (`#auto-sampling`), ticked by default, with an explainer | 61–66 |
 | `#max-tokens` became an index slider (`min="0" max="7" value="2"`, label `1,024`); its hint now says "thinking included" | 72–76 |
 | The composer gained `.composer-bar`: the **Think** pill (`#think-btn`), a spacer, then Send and Stop | 120–133 |
+| The message box gained an ARIA-linked slash-command combobox and the composer gained a visible YOLO badge | This change |
 
 ## Why it exists
 
@@ -94,6 +99,12 @@ detector are the lightweight checks for the browser client.
    - `dot`: `refreshInfo()` replaces the whole `className` of `#status-dot` with `dot ok`, `dot loading` or `dot err`, so any other class put there is wiped on the first poll.
 3. **The static text is a placeholder, not the source of truth.** `app.js` rewrites `#version`, the status, the facts, the stats, every `val-*` label and `#hint`. It also rewrites all of `#messages`: `renderAll()` replaces the empty state at init (`app.js:598`) with its own copy (`app.js:139-146`).
 4. **Control values here are only starting points.** From init on, `syncControls()` (`app.js:454-482`) owns the disabled states, `.is-disabled`, the labels and `aria-pressed`. `refreshInfo()` sets the first Think state from `generation.thinking === true`. Nothing a user sets here survives a reload; only the conversation is persisted.
+
+5. **The command menu is an input aid, not a navigation destination.**
+   `#command-menu` uses `role="listbox"`; `#input` uses `role="combobox"` and
+   owns the active-descendant relationship. Selecting an entry completes its
+   name in the textarea. Enter still invokes the slash-command handler, so a
+   mouse click cannot silently enable YOLO.
 
 ### Which function reads which id
 
@@ -166,6 +177,7 @@ Three rules follow:
 | 106–114 | Static `.empty-state` and three `.chip`s | Fallback text only | Replaced by `renderAll()` at init. The static chips never get a handler. |
 | 117–118 | `#composer`, `.composer-inner` | Composer frame, highlighted on `:focus-within` | — |
 | 119 | `textarea#input` | The message box | Grows up to 200 px (547–550). Enter sends and Shift+Enter adds a newline (552–554). Disabled while streaming (419); focused at init (601). |
+| command menu | `#command-menu`, `.command-option` | Discover and complete slash commands | `syncCommandMenu()` creates options as DOM nodes with `textContent`; server metadata is never parsed as HTML. |
 | 120 | `.composer-bar` | Flex row under the box | — |
 | 121–125 | `#think-btn.pill` (`aria-pressed="false"`) | The Think toggle | A click flips `state.think` and marks it user-chosen (568–572). `syncControls()` writes `aria-pressed` (481). The first poll with a `config` sets the starting state from `generation.thinking === true`, unless the user clicked first (531–534). |
 | 126 | `span.spacer` | Pushes Send and Stop to the right (`flex: 1`) | — |

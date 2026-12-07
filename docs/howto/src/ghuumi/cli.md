@@ -21,7 +21,7 @@ See [the academic guide](../../../ACADEMIC.md).
 
 - **Commands.** `app` (a `typer.Typer`) has six commands: `serve`, `chat`, `info`, `config`, `train` and `eval`. The `bench` sub-app adds `list`, `run`, `report` and `compare`; the `distill` sub-app adds `build` and `gold`.
 - **Config loading.** Every command that needs a configuration builds it the same way: `_load(config, **flags)` calls `load_config(config, overrides=_build_overrides(**flags))`. `chat`'s generation flags are the exception: they travel with each message instead (invariant 4).
-- **The REPL.** `chat` runs `_chat_loop`. It streams reasoning dimmed under `thinking…`, then the answer, then a token count. The answer goes back into the history, along with any tool calls and results from that turn; thoughts never do. Both print through `_printable`, because the model can repeat what a file or a command's output told it to. A control character such as an escape sequence shows as `\x1b` instead of steering the terminal.
+- **The REPL.** `chat` runs `_chat_loop`. It handles `/help`, `/reset`, `/yolo` and `/exit` locally before text reaches the model. Model replies stream reasoning dimmed under `thinking…`, then the answer, then a token count. The answer goes back into the history, along with any tool calls and results from that turn; thoughts never do. Both print through `_printable`, because the model can repeat what a file or a command's output told it to. A control character such as an escape sequence shows as `\x1b` instead of steering the terminal.
 - **The project folder.** `chat`, `serve` and `app` accept `--workspace DIR`.
   Terminal chat approves in Rich; web and desktop send approval events to the
   same-origin UI. `--shell powershell|pwsh|cmd` separately opts in to
@@ -88,11 +88,13 @@ argv ──► Typer parses argv and checks option types and bounds
    - **Only the flags you give override.** The rest of the preset still applies, e.g. `thinking_mode`'s `top_p` and `presence_penalty`.
    - **`bench run` passes its flags the same way,** through `BenchSettings`, so they win there too.
 
-5. **Every side effect still needs a person.** `chat` uses `_approve`.
+5. **Every side effect still passes through a prepared action.** By default
+   `chat` uses `_approve`.
    `serve` and `app` expose a request-scoped approval broker only to a streaming,
    same-origin tab with a random client token. `eval` and `bench` still build
    without an approver. Ordinary OpenAI requests never opt in merely because
-   workspace tools are configured.
+   workspace tools are configured. `/yolo` is a session-local way to answer the
+   prepared action automatically; it does not enable or broaden tools.
 
 ## Public API
 
@@ -126,8 +128,9 @@ The signatures show the CLI defaults. In Python, the real defaults are `typer.Op
 | `main` | `main() -> None` | Console-script entry point. Calls `ensure_utf8_streams()`, then `app()`; a `GhuumiError` prints `error:`/`hint:` and raises `SystemExit(1)`. Its `KeyboardInterrupt` branch (`interrupted`, exit 130) does not run in practice; see [Exit codes](#errors-and-exit-codes). |
 | `_build_overrides` | `_build_overrides(**kwargs: Any) -> dict[str, Any]` | Private, and the one place flags become config paths. Drops `None` values and unknown keys. `tests\test_cli.py` tests it directly. |
 | `_load` | `_load(config: str \| None, *, gaming: bool = False, **flags: Any)` | Private. Returns the `GhuumiConfig` from `load_config(config, overrides=_build_overrides(**flags))`. With `gaming`, loads again with the profile's `gaming.backend` under those flags. |
-| `_chat_loop` | `async _chat_loop(cfg: Any, single_prompt: str \| None, overrides: dict[str, Any]) -> None` | Private. The terminal REPL behind `chat`. Builds `ChatAgent(backend, cfg, approver=_approve)` before `backend.load()`, so a bad knowledge pack, documentation index, tool name or project folder, or a backend that cannot call tools, fails before the model loads. Passes `overrides` to every `agent.stream` call, prints tool calls and results as they happen, and adds the turn's whole transcript to the history. |
+| `_chat_loop` | `async _chat_loop(cfg: Any, single_prompt: str \| None, overrides: dict[str, Any]) -> None` | Private. The terminal REPL behind `chat`. Owns a fresh `SlashSession` and builds the agent before `backend.load()` with an approver that either calls `_approve` or, after `/yolo`, renders and approves one already-prepared action. A bad knowledge pack, documentation index, tool name or project folder, or a backend that cannot call tools, fails before the model loads. Passes `overrides` to every `agent.stream` call, prints tool calls and results as they happen, and adds the turn's whole transcript to the history. |
 | `_approve` | `async _approve(request: Any) -> bool` | Private. The approver; `request` is an `ApprovalRequest`. Prints `request.summary` in a yellow panel titled with the tool name, with diff lines coloured and the `$` line of a command in bold, then discards type-ahead (`_discard_type_ahead`) and asks `Allow this? [y/N]`. Only `y` or `yes` (any case) approves; anything else, end of input or Ctrl+C is no. |
+| `_show_approval` | `_show_approval(request: Any, *, title: str \| None = None) -> None` | Private. Renders the same exact action summary for a normal approval or a YOLO audit panel, without applying it. |
 | `_discard_type_ahead` | `_discard_type_ahead() -> None` | Private. Drops the keys typed before the approval prompt appeared, so that a `y` and Enter typed in reply to the model's prose cannot approve a change you have not seen. Only an interactive terminal is flushed (`msvcrt` on Windows, `termios.tcflush` elsewhere); piped answers are kept for the prompts. |
 | `_visible` | `_visible(text: str) -> str` | Private. Spells out control and invisible formatting characters, and every line break except `\n` (Unicode categories Cc, Cf, Zl and Zp, except tab and newline), as `\xNN` or `\uNNNN`, so text from the model cannot hide or disguise lines of the approval panel. |
 | `_printable` | `_printable(text: str) -> str` | Private. Streamed thoughts and answers go through it before printing. It spells out control characters (category Cc, except tab and newline) as `\xNN` and drops carriage returns. Then an escape sequence the model repeats from a file or from a command's output cannot clear the screen or redraw earlier lines, including the next approval panel. Unlike `_visible`, it keeps formatting characters such as the joiners inside emoji, since a reply is read, not approved. |
@@ -248,7 +251,10 @@ Context: 2 message(s), ~218 prompt tokens, max_tokens=256, temperature=0.0.
 
 **REPL.** Lines go through one by one:
 - an empty line is skipped;
+- `/help` lists commands and aliases;
 - `/reset` empties the history;
+- `/yolo` toggles session-only auto-approval; `/yolo on`, `off` and `status`
+  select or report the mode explicitly;
 - `/exit` or `/quit` leaves with exit 0;
 - so does end of input: the end of piped input, or Ctrl+Z then Enter on Windows.
 
@@ -257,14 +263,14 @@ Piped input is not echoed, so the prompts run together:
 ```text
 PS> "hi", "", "/reset", "/exit" | ghuumi chat -c test
 echo on cpu (none), 8,192 token context
-Type your message. /reset clears history, /exit quits.
+Type your message. /help lists commands, /reset clears history, /exit quits.
 
 you › 
 [echo:8f434346] You said: hi
 Context: 2 message(s), ~218 prompt tokens, max_tokens=256, temperature=0.0.
 
 218 prompt + 18 completion tokens
-you › you › history cleared
+you › you › Conversation history cleared.
 you › 
 ```
 
@@ -281,14 +287,17 @@ you ›
 `--workspace DIR` (`-w`) offers the normal project tools (`list_files`,
 `read_file`, `write_file`, `edit_file`, `run_command`, `scaffold_app`) in
 terminal, web and desktop. Listing and reading run at once. Every change and
-every command shows exactly what will happen and waits for approval. Terminal
+every command is prepared and shown before it runs. It waits for approval by
+default; `/yolo on` removes only the wait in the current terminal session or
+browser tab. Terminal
 uses `y`; web and desktop use an action card:
 
 - **a new file:** its path, line count and whole content, as a diff against nothing;
 - **an edit:** a unified diff;
 - **a command:** the arguments as they will run, the folder, the program the name resolved to, and the time limit.
 
-With a real model you ask in plain words, and the model decides which calls to make:
+With a real model you ask in plain words, and the model decides which calls to make.
+The default is still to show the exact action and wait for `y`.
 
 ```powershell
 New-Item -ItemType Directory C:\projects\hello-node -Force | Out-Null
@@ -304,7 +313,7 @@ The echo backend in `configs\test.yaml` takes the calls as `/tool` lines instead
 echo on cpu (none), 8,192 token context
 tools: list_files, read_file, write_file, edit_file, run_command
 project folder: C:\Users\you\projects\scratch (every change and command asks you first)
-Type your message. /reset clears history, /exit quits.
+Type your message. /help lists commands, /reset clears history, /exit quits.
 
 you › /tool write_file {"path": "hello.py", "content": "print(\"hello\")\n"}
 
@@ -367,7 +376,7 @@ you › /exit
 - **The token line adds up every round of the turn**: above, the round that made the call plus the round that answered.
 - **History.** Calls and results stay in the history until `/reset`, so a later message can refer to what was done. They count against `agent.max_history_tokens` like any other message.
 - **Rounds.** One message may make up to `agent.max_tool_iterations` rounds of calls (10). Calls beyond that are not run, and the reply ends with `[Stopped after 10 tool rounds (agent.max_tool_iterations). Reply 'continue' to let it keep going.]`.
-- **`-q` asks too.** At a terminal it asks like the REPL. Piped, it reads the answers from the following input lines, and at the end of input every change and command is refused.
+- **`-q` asks too.** At a terminal it asks like the REPL. Piped, it reads the answers from the following input lines, and at the end of input every change and command is refused. Slash commands are accepted in one-shot mode too, but `/yolo` has no later turn to affect before that process exits.
 - **The backend must call tools.** `llamacpp_server` (`-c qwen36`), `openai_compat` and `echo` can. `transformers` and `llamacpp` stop before the model loads, with `error: The <name> backend cannot call tools, ...`.
 - **Which programs.** `agent.workspace.allowed_commands`: `python`, `node`, `npm`, `npx` and `dotnet` by default. They run without a shell, with a time limit, an output cap and a scrubbed environment ([`commands.md`](agent/commands.md)). For which paths the file tools refuse, see [`workspace.md`](agent/workspace.md).
 - **Approval is the safety boundary for commands.** The folder confines the file tools, but an approved program runs with your permissions and can reach anything you can: `python -c ...`, an npm script, or a file the model wrote earlier. Read each command, and the files it will run, before you answer `y`.
