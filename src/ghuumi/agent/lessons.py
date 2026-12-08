@@ -6,9 +6,10 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 import uuid
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -113,33 +114,35 @@ class LessonStore:
                 hint="Shorten the lesson. Ghuumi does not silently truncate saved lessons.",
             )
 
-        current = self.list()
-        lesson = Lesson(
-            id=uuid.uuid4().hex[:12],
-            text=value,
-            created_at=datetime.now(timezone.utc),
-        )
-        lessons = [*current, lesson]
-        self._render(lessons)  # validate the prompt-wide bound before writing
-        self._write(_LessonFile(workspace=self.workspace_key, lessons=lessons))
+        with self._mutation_transaction():
+            current = self.list()
+            lesson = Lesson(
+                id=uuid.uuid4().hex[:12],
+                text=value,
+                created_at=datetime.now(timezone.utc),
+            )
+            lessons = [*current, lesson]
+            self._render(lessons)  # validate the prompt-wide bound before writing
+            self._write(_LessonFile(workspace=self.workspace_key, lessons=lessons))
         return lesson
 
     def forget(self, lesson_id: str) -> Lesson:
         """Remove exactly one lesson by its stable id."""
         normalized = lesson_id.strip().casefold()
-        current = self.list()
-        found = next((lesson for lesson in current if lesson.id == normalized), None)
-        if found is None:
-            raise LessonStoreError(
-                f"Unknown project lesson id {lesson_id!r}.",
-                hint="Run `/lessons` and copy one of its listed ids.",
+        with self._mutation_transaction():
+            current = self.list()
+            found = next((lesson for lesson in current if lesson.id == normalized), None)
+            if found is None:
+                raise LessonStoreError(
+                    f"Unknown project lesson id {lesson_id!r}.",
+                    hint="Run `/lessons` and copy one of its listed ids.",
+                )
+            self._write(
+                _LessonFile(
+                    workspace=self.workspace_key,
+                    lessons=[lesson for lesson in current if lesson.id != normalized],
+                )
             )
-        self._write(
-            _LessonFile(
-                workspace=self.workspace_key,
-                lessons=[lesson for lesson in current if lesson.id != normalized],
-            )
-        )
         return found
 
     def reference_context(self) -> str:
@@ -191,6 +194,17 @@ class LessonStore:
                 hint="Check that Ghuumi's local data folder is writable, then retry.",
             ) from exc
 
+    @contextmanager
+    def _mutation_transaction(self) -> Iterator[None]:
+        try:
+            with _interprocess_lock(self.path.with_suffix(".lock")):
+                yield
+        except OSError as exc:
+            raise LessonStoreError(
+                f"Cannot save project lessons {self.path}: {exc}",
+                hint="Check that Ghuumi's local data folder is writable, then retry.",
+            ) from exc
+
     @staticmethod
     def _render(lessons: Sequence[Lesson]) -> str:
         if not lessons:
@@ -210,6 +224,39 @@ class LessonStore:
                 hint="Run `/forget <id>` before adding more project lessons.",
             )
         return rendered
+
+
+@contextmanager
+def _interprocess_lock(path: Path) -> Iterator[None]:
+    """Hold an OS-backed lock until the mutation's complete transaction exits."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the inode stable for waiters. Closing the descriptor releases the lock
+    # on normal exit and process failure, so the file itself never becomes stale.
+    with path.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+
+        if os.name == "nt":
+            import errno
+            import msvcrt
+
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                        raise
+                    time.sleep(0.05)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)  # type: ignore[attr-defined]
+
+        yield
 
 
 def _atomic_write(path: Path, text: str) -> None:

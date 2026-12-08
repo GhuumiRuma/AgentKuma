@@ -1,6 +1,9 @@
 """Protect prompt normalization, memory trimming, and echo-backed agent calls."""
 
+import multiprocessing
+from contextlib import suppress
 from pathlib import Path
+from threading import BrokenBarrierError
 
 import pytest
 
@@ -16,6 +19,26 @@ from ghuumi.core.types import GenerationParams, Message, Role
 
 def count_words(messages: list[Message]) -> int:
     return sum(len(m.content.split()) + 1 for m in messages)
+
+
+def _mutate_lesson_after_synchronized_read(
+    project, home, operation, value, ready, start, barrier
+) -> None:
+    class SynchronizedLessonStore(LessonStore):
+        def _read(self):
+            state = super()._read()
+            with suppress(BrokenBarrierError):
+                barrier.wait(timeout=2)
+            return state
+
+    store = SynchronizedLessonStore(project, home=home)
+    ready.set()
+    if not start.wait(timeout=15):
+        raise TimeoutError("timed out waiting to start the lesson mutation")
+    if operation == "add":
+        store.add(value)
+    else:
+        store.forget(value)
 
 
 def test_ensure_system_message_inserts_exactly_one_system_at_index_zero() -> None:
@@ -251,6 +274,57 @@ class TestChatAgent:
             store.add("Use the repository formatter.")
         assert store.list() == []
         assert not store.path.exists()
+
+    def test_project_lesson_mutations_are_serialized_across_processes(
+        self, tmp_path: Path
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        home = tmp_path / "data"
+        store = LessonStore(project, home=home)
+        forgotten = store.add("Remove this lesson.")
+
+        context = multiprocessing.get_context("spawn")
+        start = context.Event()
+        add_ready = context.Event()
+        forget_ready = context.Event()
+        read_barrier = context.Barrier(2)
+        add_text = "Keep this concurrent addition."
+        processes = [
+            context.Process(
+                target=_mutate_lesson_after_synchronized_read,
+                args=(str(project), str(home), "add", add_text, add_ready, start, read_barrier),
+            ),
+            context.Process(
+                target=_mutate_lesson_after_synchronized_read,
+                args=(
+                    str(project),
+                    str(home),
+                    "forget",
+                    forgotten.id,
+                    forget_ready,
+                    start,
+                    read_barrier,
+                ),
+            ),
+        ]
+
+        try:
+            for process in processes:
+                process.start()
+            assert add_ready.wait(timeout=15)
+            assert forget_ready.wait(timeout=15)
+            start.set()
+            for process in processes:
+                process.join(timeout=15)
+                assert process.exitcode == 0
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+                process.join(timeout=5)
+
+        assert [lesson.text for lesson in store.list()] == [add_text]
 
 
 class TestThinkingParams:

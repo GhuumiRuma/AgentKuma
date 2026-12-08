@@ -158,11 +158,28 @@ async def test_eval_can_toggle_only_the_project_lesson_context(
     monkeypatch.setattr("ghuumi.agent.lessons.default_lessons_dir", lambda: data_home)
     LessonStore(project).add("This project uses Windows PowerShell 5.1.")
     echo_config.agent.workspace.root = str(project)
-    suite = tmp_path / "held-out.jsonl"
-    suite.write_text(
-        '{"prompt":"Name the shell.","must_include":["PowerShell"],"max_tokens":16}\n',
-        encoding="utf-8",
+    suite = (
+        Path(__file__).resolve().parents[1]
+        / "data"
+        / "samples"
+        / "project_lessons_eval.jsonl"
     )
+    cases = [
+        json.loads(line)
+        for line in suite.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    convention = cases[0]
+    prompt = convention["prompt"].casefold()
+    assert all(term not in prompt for term in ("windows", "powershell", "bash", "gnu"))
+    assert {
+        "Get-ChildItem",
+        "-Recurse",
+        "-File",
+        "Sort-Object Length -Descending",
+        "Select-Object -First 10",
+    }.issubset(convention["must_include"])
+    assert {"find ", "du "}.issubset(convention["must_not_include"])
     observed: list[str | None] = []
     prepare = ChatAgent.prepare
 
@@ -186,8 +203,9 @@ async def test_eval_can_toggle_only_the_project_lesson_context(
     monkeypatch.setattr(ChatAgent, "prepare", observe)
     await run_eval(echo_config, suite=str(suite), use_project_lessons=True)
     await run_eval(echo_config, suite=str(suite), use_project_lessons=False)
-    assert "PowerShell 5.1" in (observed[0] or "")
-    assert observed[1] is None
+    lesson_run, control_run = observed[: len(cases)], observed[len(cases) :]
+    assert all("PowerShell 5.1" in (context or "") for context in lesson_run)
+    assert control_run == [None] * len(cases)
 
 
 def test_bench_list_names_every_benchmark() -> None:

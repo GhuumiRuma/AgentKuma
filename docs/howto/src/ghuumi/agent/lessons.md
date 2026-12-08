@@ -100,6 +100,12 @@ matches it case-insensitively. Writes use a same-directory temporary file,
 flush it, `fsync` it and replace the previous JSON atomically. A failed replace
 cleans up the temporary file and leaves the previous store intact.
 
+Before either `/learn` or `/forget` reads the current state, it takes a
+per-workspace OS file lock and holds it through validation and replacement.
+The sibling `<digest>.lock` file remains in place so waiting processes cannot
+lock a replaced file identity; the operating system releases the lock when the
+file closes, including when a process exits unexpectedly.
+
 ## Limits and validation
 
 | Bound | Value | Failure behavior |
@@ -129,7 +135,7 @@ They do not prove that a particular model changes its answer. Use the held-out
 evaluation sample for that separate question:
 
 ```powershell
-$project = New-Item -ItemType Directory -Force "$env:TEMP\ghuumi-lesson-eval"
+$project = New-Item -ItemType Directory -Force "$env:TEMP\ghuumi-lesson-eval-$([Guid]::NewGuid())"
 
 ghuumi eval -c qwen36 -w $project `
   -s data\samples\project_lessons_eval.jsonl `
