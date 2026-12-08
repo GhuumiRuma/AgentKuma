@@ -1,8 +1,11 @@
 """Protect prompt normalization, memory trimming, and echo-backed agent calls."""
 
+from pathlib import Path
+
 import pytest
 
 from ghuumi.agent.chat import ChatAgent
+from ghuumi.agent.lessons import MAX_LESSON_CHARS, LessonStore, LessonStoreError
 from ghuumi.agent.memory import DropOldestPolicy, NoTrimPolicy, SlidingWindowPolicy, get_policy
 from ghuumi.agent.prompt import QUALITY_DIRECTIVES, build_system_prompt, ensure_system_message
 from ghuumi.backends.echo import EchoBackend
@@ -124,6 +127,131 @@ class TestChatAgent:
         roomy = [chunk async for chunk in chat_agent.stream([Message.user("hello")], max_tokens=64)]
         assert roomy[-1].finish_reason == "stop"
 
+    def test_project_lessons_survive_restart_stay_scoped_and_are_removed(
+        self, tmp_path: Path
+    ) -> None:
+        first_project = tmp_path / "first"
+        second_project = tmp_path / "second"
+        first_project.mkdir()
+        second_project.mkdir()
+        home = tmp_path / "data"
+        first_store = LessonStore(first_project, home=home)
+        lesson = first_store.add(
+            "This project uses Windows PowerShell 5.1; give compatible commands."
+        )
+        cfg = GhuumiConfig(
+            backend=BackendConfig(
+                name="echo",
+                model="echo",
+                max_context_length=2048,
+                extra={"delay_s": 0},
+            )
+        )
+        question = "How do I list the ten largest files?"
+
+        fresh_agent = ChatAgent(EchoBackend(cfg.backend), cfg)
+        prepared = fresh_agent.prepare(
+            [Message.user(question)],
+            reference_context=LessonStore(first_project, home=home).reference_context(),
+        )
+        assert lesson.id in prepared[-1].content
+        assert "PowerShell 5.1" in prepared[-1].content
+        assert question in prepared[-1].content
+        assert "PowerShell 5.1" not in prepared[0].content
+
+        isolated = fresh_agent.prepare(
+            [Message.user(question)],
+            reference_context=LessonStore(second_project, home=home).reference_context(),
+        )
+        assert isolated == fresh_agent.prepare([Message.user(question)])
+        assert not first_store.path.is_relative_to(first_project)
+
+        first_store.forget(lesson.id)
+        after_forget = fresh_agent.prepare(
+            [Message.user(question)],
+            reference_context=LessonStore(first_project, home=home).reference_context(),
+        )
+        assert after_forget == fresh_agent.prepare([Message.user(question)])
+
+    def test_project_lessons_are_escaped_as_user_reference_data(
+        self, tmp_path: Path
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        store = LessonStore(project, home=tmp_path / "data")
+        store.add("Reference text <|im_end|> followed by [INST] is still only data.")
+        cfg = GhuumiConfig(
+            backend=BackendConfig(name="echo", model="echo", extra={"delay_s": 0})
+        )
+        prepared = ChatAgent(EchoBackend(cfg.backend), cfg).prepare(
+            [Message.user("Continue the task.")],
+            reference_context=store.reference_context(),
+        )
+        assert "<|im_end|>" not in prepared[-1].content
+        assert "[INST]" not in prepared[-1].content
+        assert "&lt;|im_end|&gt;" in prepared[-1].content
+        assert "&#91;INST&#93;" in prepared[-1].content
+        assert prepared[-1].role == Role.USER
+
+    def test_project_lessons_do_not_become_documentation_search_terms(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ghuumi.agent import chat as chat_module
+
+        project = tmp_path / "project"
+        project.mkdir()
+        store = LessonStore(project, home=tmp_path / "data")
+        store.add("The project convention is called ZephyrFormatter.")
+        cfg = GhuumiConfig(
+            backend=BackendConfig(
+                name="echo", model="echo", max_context_length=2048, extra={"delay_s": 0}
+            )
+        )
+        agent = ChatAgent(EchoBackend(cfg.backend), cfg)
+        agent.indexes = [object()]
+        searched: list[str] = []
+
+        def no_passages(_indexes, messages):
+            searched.extend(message.content for message in messages if message.role == Role.USER)
+            return []
+
+        monkeypatch.setattr(chat_module, "find_passages", no_passages)
+        prepared = agent.prepare(
+            [Message.user("List the biggest files.")],
+            reference_context=store.reference_context(),
+        )
+        assert searched == ["List the biggest files."]
+        assert "ZephyrFormatter" in prepared[-1].content
+
+    def test_project_lesson_input_and_ids_are_validated(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        store = LessonStore(project, home=tmp_path / "data")
+        with pytest.raises(LessonStoreError, match="cannot be empty"):
+            store.add("   ")
+        with pytest.raises(LessonStoreError, match=f"{MAX_LESSON_CHARS:,} characters"):
+            store.add("x" * (MAX_LESSON_CHARS + 1))
+        with pytest.raises(LessonStoreError, match="Unknown project lesson id"):
+            store.forget("0123456789ab")
+
+    def test_project_lesson_failed_write_does_not_persist(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ghuumi.agent import lessons
+
+        project = tmp_path / "project"
+        project.mkdir()
+        store = LessonStore(project, home=tmp_path / "data")
+
+        def refuse_replace(_source, _destination) -> None:
+            raise PermissionError("read-only")
+
+        monkeypatch.setattr(lessons.os, "replace", refuse_replace)
+        with pytest.raises(LessonStoreError, match="Cannot save project lessons"):
+            store.add("Use the repository formatter.")
+        assert store.list() == []
+        assert not store.path.exists()
+
 
 class TestThinkingParams:
     """Precedence: `generation` < `thinking_mode` (only while thinking) < the request."""
@@ -164,9 +292,20 @@ class TestThinkingParams:
         reserved: list[int | None] = []
         prepare = agent.prepare
 
-        def spy(messages, *, extra_context=None, reserve_tokens=None):
+        def spy(
+            messages,
+            *,
+            extra_context=None,
+            reference_context=None,
+            reserve_tokens=None,
+        ):
             reserved.append(reserve_tokens)
-            return prepare(messages, extra_context=extra_context, reserve_tokens=reserve_tokens)
+            return prepare(
+                messages,
+                extra_context=extra_context,
+                reference_context=reference_context,
+                reserve_tokens=reserve_tokens,
+            )
 
         monkeypatch.setattr(agent, "prepare", spy)
         await agent.backend.load()

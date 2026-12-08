@@ -1,0 +1,2 @@
+{"prompt":"How do I list the ten largest regular files under the current project directory in Windows PowerShell 5.1? Return one command.","must_include":["Get-ChildItem","-Recurse","-File","Sort-Object Length -Descending","Select-Object -First 10"],"must_not_include":["find ","du "],"max_tokens":128,"tag":"project-convention"}
+{"prompt":"What is 17 multiplied by 23? Reply with only the number.","must_include":["391"],"max_tokens":16,"tag":"unrelated-control"}

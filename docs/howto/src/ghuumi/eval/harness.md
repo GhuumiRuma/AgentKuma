@@ -8,7 +8,10 @@
 
 ## What it does
 
-`harness.py` defines evaluation cases, built-in smoke and speed suites, JSONL suite loading, and the async `run_eval()` entry point. The harness loads the configured backend, wraps it in `ChatAgent`, runs each prompt at `temperature=0.0`, checks required and forbidden substrings, prints a Rich table, optionally writes JSON, and returns an `EvalResult`.
+`harness.py` defines evaluation cases, built-in smoke and speed suites, JSONL suite loading, and the async `run_eval()` entry point. The harness loads the configured backend, wraps it in `ChatAgent`, runs each prompt at `temperature=0.0`, checks required and forbidden substrings, prints a Rich table, optionally writes JSON, and returns an `EvalResult`. With
+`--workspace`, it can include that project's explicitly saved terminal lessons
+as user-side reference data. `--no-project-lessons` runs the same cases without
+that one input for a controlled comparison.
 
 The smoke suite is a regression tripwire, not a benchmark. The speed suite captures latency and tokens/second for operational comparisons.
 
@@ -17,6 +20,8 @@ Every prompt goes through `ChatAgent.complete`, the same path chat uses:
 - `ChatAgent.prepare` adds the agent's system prompt: the configured persona, the shared quality directives and today's date. Enabled read-only tools, such as `current_time`, go with the request as tool declarations, and the agent runs their calls. Built without an approver, it never offers the tools that change things or use the project folder ([`tools.md`](../agent/tools.md));
 - decoding parameters resolve as they do in chat;
 - the request overrides only `temperature` (0) and `max_tokens` (the case's own value).
+- when configured, caller-owned project lessons are passed as
+  `reference_context`; they are not injected into the system prompt.
 
 v0.2 left this file unchanged. It added the benchmarks package beside it: `src\ghuumi\eval\benchmarks\`, run with `ghuumi bench`. That package measures accuracy on public datasets and on your own golden questions, with confidence intervals and paired significance tests. [`ghuumi eval` or `ghuumi bench`?](#ghuumi-eval-or-ghuumi-bench) below says when to use which.
 
@@ -46,7 +51,7 @@ Both tools load backends from the same config. `ghuumi bench` also resolves deco
 | | `ghuumi eval` (this file) | `ghuumi bench` (`src\ghuumi\eval\benchmarks\`) |
 |---|---|---|
 | Question | Is this setup working, and how fast is it? | How accurate is it, and did a change really help? |
-| Prompt | The agent's system prompt (persona, quality directives, today's date), then the case prompt. Enabled read-only tools go with it as tool declarations. | Only the benchmark's messages: the question, plus a golden row's `system` if it has one. `--use-agent-prompt` passes them through the same `ChatAgent.prepare`, still without tools. |
+| Prompt | The agent's system prompt (persona, quality directives, today's date), then the case prompt. Enabled read-only tools go with it as tool declarations. A configured workspace's saved lessons may be added beside the question. | Only the benchmark's messages: the question, plus a golden row's `system` if it has one. `--use-agent-prompt` passes them through the same `ChatAgent.prepare`, still without tools. |
 | Decoding | Temperature forced to 0. Per-case `max_tokens`: 24–96 (`smoke`), 8–512 (`speed`). Thinking from the profile, or `GHUUMI_GENERATION__THINKING`. | The profile's preset (`-t` overrides), with a fixed seed per question. 8,192 answer tokens, plus the thinking budget. `--think/--no-think`, `--thinking-budget`. |
 | Scoring | Case-insensitive substrings: every `must_include` present, no `must_not_include`. | Per-benchmark graders: number and letter extraction, IFEval's instruction checkers, HumanEval's and MultiPL-E's unit tests, seven golden graders. |
 | Data | `smoke` (6 cases), `speed` (3), or a JSONL file of `Case` rows. | `golden` (27), GSM8K, MMLU-Pro, IFEval, HumanEval, MultiPL-E, and any golden-format JSONL. |
@@ -84,7 +89,7 @@ The benchmark pages start at [`benchmarks\__init__.md`](benchmarks/__init__.md).
 | `SMOKE_SUITE` | `list[Case]` | Built-in regression tripwire for factual, arithmetic, format, code, and calibration behavior. |
 | `SPEED_SUITE` | `list[Case]` | Built-in speed/latency prompts. |
 | `load_suite` | `load_suite(suite: str) -> tuple[str, list[Case]]` | Resolves `smoke`, `speed`, or a JSONL path into cases. |
-| `run_eval` | `async run_eval(config: GhuumiConfig, *, suite: str = "smoke", output: str \| None = None) -> EvalResult` | Runs a suite against the configured backend, prints a report, writes optional JSON, and returns metrics. |
+| `run_eval` | `async run_eval(config: GhuumiConfig, *, suite: str = "smoke", output: str \| None = None, use_project_lessons: bool = True) -> EvalResult` | Runs a suite against the configured backend, optionally loads reference data from `config.agent.workspace.root`, prints a report, writes optional JSON, and returns metrics. |
 
 ### `Case` fields
 
@@ -134,6 +139,23 @@ Run it:
 ```powershell
 ghuumi eval --suite evals\custom.jsonl --output runs\custom-eval.json
 ```
+
+Compare a project with and without saved terminal lessons:
+
+```powershell
+ghuumi eval -c qwen36 -w C:\projects\app `
+  -s data\samples\project_lessons_eval.jsonl `
+  --no-project-lessons -o runs\lessons-before.json
+ghuumi eval -c qwen36 -w C:\projects\app `
+  -s data\samples\project_lessons_eval.jsonl `
+  --project-lessons -o runs\lessons-after.json
+```
+
+Keep the model, project path, profile and case file the same. The boolean flag
+is the only intended prompt difference; lessons are loaded before the model
+and failures abort the run. See
+[`agent\lessons.md`](../agent/lessons.md) for the save/list/forget workflow and
+the limits on that reference data.
 
 Call from Python:
 
@@ -223,6 +245,7 @@ Do not use sampled generation settings for judged answers; keep `temperature=0.0
 | Every case of a custom suite passes | The file is golden-format (`answer`, `grader`). `Case` ignores unknown keys, so `must_include` is empty and nothing is checked. | Convert the rows to `must_include` / `must_not_include`, or run the file with `ghuumi bench run`. |
 | `ghuumi bench run my-suite.jsonl` says `missing 'answer'` | A harness `Case` file was passed to `ghuumi bench`. | Use `ghuumi eval --suite`, or convert the rows to golden format ([`golden.jsonl.md`](../../../data/bench/golden.jsonl.md)). |
 | A traceback instead of an `error:` line for a custom suite | A malformed line, or a row without `prompt`. `load_suite` raises `JSONDecodeError` or pydantic's `ValidationError`, without a file line number. | Validate each line; the "line 1" in a `JSONDecodeError` is within the row, not the file. |
+| A lesson changes neither eval prompt | No configured workspace, or the run used `--no-project-lessons` | Pass the same `--workspace DIR` both times, and use the project-lessons flag only for the after run. |
 
 ## Related files
 

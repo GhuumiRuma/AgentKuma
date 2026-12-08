@@ -155,6 +155,24 @@ workspace or command allowlist, or persist in config. Use `/yolo off` to restore
 the normal approval flow. Actions and commands still run with your permissions,
 so treat YOLO as a convenience for trusted, reviewed work rather than a sandbox.
 
+Terminal chat can also remember an explicit project convention. Start with
+`--workspace` or configure `agent.workspace.root`, then teach it:
+
+```text
+you > /learn This project uses Windows PowerShell 5.1; give compatible commands.
+Saved project lesson 7e0b7ef1a8c2. It will be used in later chats for this project.
+you > /lessons
+you > /forget 7e0b7ef1a8c2
+```
+
+`/learn` saves only the text after the command, outside the checkout in Ghuumi's
+local app data. A fresh chat for the same project receives it as bounded,
+untrusted reference text; another workspace does not. This is not fine-tuning,
+does not scan conversation history, and never changes tool permissions or
+approval. Each lesson is limited to 2,000 characters. See the
+[lesson store guide](docs/howto/src/ghuumi/agent/lessons.md) for limits and a
+repeatable before/after evaluation.
+
 ### Shell commands and Playwright
 
 `run_command` remains an argv-only runner: it does not send commands through a
@@ -340,7 +358,7 @@ scripts/       setup.ps1 (install), verify.ps1 (layered self-check),
                get-llama-server.ps1 (inference engine), check_graders.py (grader proof),
                overnight.ps1 (frees the GPU and runs a long job while you sleep)
 docs/howto/    a page for every source file
-tests/         pytest suite (1519 tests), runs with no GPU in under a minute
+tests/         pytest suite (1527 tests), runs with no GPU in under a minute
 ```
 
 ## Requirements

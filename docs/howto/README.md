@@ -147,6 +147,7 @@ Results and method: [docs/BENCHMARKS.md](../BENCHMARKS.md).
 | `configs/curriculum/cs-foundations.yaml` | [page](configs/cs-foundations.yaml.md) | **Curriculum phase 1**: computer science fundamentals, measured and supplied with references |
 | `data/samples/chat_train.jsonl` | [page](configs/chat_train.jsonl.md) | **The SFT data format**, and how to build your own |
 | `data/samples/corpus.txt` | [page](configs/corpus.txt.md) | Pretraining corpus format |
+| `data/samples/project_lessons_eval.jsonl` | [page](configs/project_lessons_eval.jsonl.md) | Before/after held-out check for terminal project lessons |
 
 ## Project root
 

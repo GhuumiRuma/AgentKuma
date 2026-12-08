@@ -34,6 +34,7 @@ from ghuumi.agent.chat import (
     _normalize_calls,
     _parse_arguments,
 )
+from ghuumi.agent.lessons import LessonStore
 from ghuumi.agent.slash import SlashCommandError, SlashSession, parse_slash_command
 from ghuumi.agent.tools import WORKSPACE_TOOLS, ApprovalRequest, Tool, declined
 from ghuumi.agent.untrusted import CONTROL_TOKEN, neutralize_control_tokens
@@ -835,6 +836,70 @@ def test_slash_commands_are_session_local_and_support_explicit_yolo_modes() -> N
         session.run(parse_slash_command("/yolo maybe") or pytest.fail("not parsed"))
     with pytest.raises(SlashCommandError, match="Unknown command"):
         parse_slash_command("/not-a-command")
+
+
+def test_slash_project_lessons_require_a_workspace_and_preserve_the_submitted_text(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(SlashCommandError, match="--workspace DIR"):
+        SlashSession().run(parse_slash_command("/learn remember this") or pytest.fail("missing"))
+
+    project = tmp_path / "project"
+    project.mkdir()
+    store = LessonStore(project, home=tmp_path / "data")
+    session = SlashSession(lesson_store=store)
+    saved = session.run(
+        parse_slash_command("/learn Keep  internal spaces and  punctuation; exactly.")
+        or pytest.fail("missing")
+    )
+    lesson_id = store.list()[0].id
+    assert saved.action == "learn"
+    assert f"lesson {lesson_id}" in saved.message
+    assert store.list()[0].text == "Keep  internal spaces and  punctuation; exactly."
+    assert lesson_id in session.run(
+        parse_slash_command("/lessons") or pytest.fail("missing")
+    ).message
+    assert session.auto_approve is False
+
+    session.run(parse_slash_command(f"/forget {lesson_id}") or pytest.fail("missing"))
+    assert store.list() == []
+    with pytest.raises(SlashCommandError, match="Unknown project lesson id"):
+        session.run(parse_slash_command(f"/forget {lesson_id}") or pytest.fail("missing"))
+
+
+def test_chat_project_lessons_persist_across_new_sessions_and_can_be_forgotten(
+    echo_profile: Path,
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = tmp_path / "lesson-data"
+    monkeypatch.setattr(
+        "ghuumi.agent.lessons.default_lessons_dir", lambda: storage
+    )
+
+    def command(prompt: str) -> str:
+        result = CliRunner().invoke(
+            app,
+            ["chat", "-c", str(echo_profile), "-w", str(project), "-q", prompt],
+            env=WIDE,
+        )
+        assert result.exit_code == 0, result.output
+        return ANSI.sub("", result.output)
+
+    learned = command(
+        "/learn This project uses Windows PowerShell 5.1; use compatible commands."
+    )
+    match = re.search(r"Saved project lesson ([0-9a-f]{12})", learned)
+    assert match is not None
+    lesson_id = match.group(1)
+    listed = command("/lessons")
+    assert lesson_id in listed
+    assert "Windows PowerShell 5.1" in listed
+
+    command(f"/forget {lesson_id}")
+    assert command("/lessons").count("No project lessons saved.") == 1
+    assert LessonStore(project, home=storage).list() == []
 
 
 def test_chat_yolo_auto_approves_only_after_the_command_is_entered(

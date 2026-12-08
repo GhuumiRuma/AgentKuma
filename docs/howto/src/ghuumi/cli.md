@@ -21,7 +21,14 @@ See [the academic guide](../../../ACADEMIC.md).
 
 - **Commands.** `app` (a `typer.Typer`) has six commands: `serve`, `chat`, `info`, `config`, `train` and `eval`. The `bench` sub-app adds `list`, `run`, `report` and `compare`; the `distill` sub-app adds `build` and `gold`.
 - **Config loading.** Every command that needs a configuration builds it the same way: `_load(config, **flags)` calls `load_config(config, overrides=_build_overrides(**flags))`. `chat`'s generation flags are the exception: they travel with each message instead (invariant 4).
-- **The REPL.** `chat` runs `_chat_loop`. It handles `/help`, `/reset`, `/yolo` and `/exit` locally before text reaches the model. Model replies stream reasoning dimmed under `thinking…`, then the answer, then a token count. The answer goes back into the history, along with any tool calls and results from that turn; thoughts never do. Both print through `_printable`, because the model can repeat what a file or a command's output told it to. A control character such as an escape sequence shows as `\x1b` instead of steering the terminal.
+- **The REPL.** `chat` runs `_chat_loop`. It handles `/help`, `/reset`, `/yolo`,
+  `/learn`, `/lessons`, `/forget` and `/exit` locally before text reaches the
+  model. Model replies stream reasoning dimmed under `thinking…`, then the
+  answer, then a token count. The answer goes back into the history, along
+  with any tool calls and results from that turn; thoughts never do. Both print
+  through `_printable`, because the model can repeat what a file or a command's
+  output told it to. A control character such as an escape sequence shows as
+  `\x1b` instead of steering the terminal.
 - **The project folder.** `chat`, `serve` and `app` accept `--workspace DIR`.
   Terminal chat approves in Rich; web and desktop send approval events to the
   same-origin UI. `--shell powershell|pwsh|cmd` separately opts in to
@@ -253,6 +260,9 @@ Context: 2 message(s), ~218 prompt tokens, max_tokens=256, temperature=0.0.
 - an empty line is skipped;
 - `/help` lists commands and aliases;
 - `/reset` empties the history;
+- `/learn <lesson>`, `/lessons` and `/forget <id>` manage persistent
+  conventions for the configured workspace; they need `--workspace` (or
+  `agent.workspace.root`) and do not change tool approval;
 - `/yolo` toggles session-only auto-approval; `/yolo on`, `off` and `status`
   select or report the mode explicitly;
 - `/exit` or `/quit` leaves with exit 0;
@@ -273,6 +283,23 @@ Context: 2 message(s), ~218 prompt tokens, max_tokens=256, temperature=0.0.
 you › you › Conversation history cleared.
 you › 
 ```
+
+Saved lessons belong to the configured project, not the conversation:
+
+```text
+you › /learn This project uses Windows PowerShell 5.1; give compatible commands.
+Saved project lesson 7e0b7ef1a8c2. It will be used in later chats for this project.
+you › /lessons
+Project lessons
+  7e0b7ef1a8c2  This project uses Windows PowerShell 5.1; give compatible commands.
+you › /forget 7e0b7ef1a8c2
+Forgot project lesson 7e0b7ef1a8c2.
+```
+
+The CLI reloads project lessons for every normal question. `ChatAgent` receives
+them as untrusted `reference_context` in the latest user message, so the agent
+itself remains stateless. See [`agent\lessons.md`](agent/lessons.md) for the
+local data path, limits and evaluation workflow.
 
 **Ending a session:**
 - **Ctrl+C, at the prompt or during an answer, exits 130 with no message**, and the conversation is gone.
@@ -376,7 +403,7 @@ you › /exit
 - **The token line adds up every round of the turn**: above, the round that made the call plus the round that answered.
 - **History.** Calls and results stay in the history until `/reset`, so a later message can refer to what was done. They count against `agent.max_history_tokens` like any other message.
 - **Rounds.** One message may make up to `agent.max_tool_iterations` rounds of calls (10). Calls beyond that are not run, and the reply ends with `[Stopped after 10 tool rounds (agent.max_tool_iterations). Reply 'continue' to let it keep going.]`.
-- **`-q` asks too.** At a terminal it asks like the REPL. Piped, it reads the answers from the following input lines, and at the end of input every change and command is refused. Slash commands are accepted in one-shot mode too, but `/yolo` has no later turn to affect before that process exits.
+- **`-q` asks too.** At a terminal it asks like the REPL. Piped, it reads the answers from the following input lines, and at the end of input every change and command is refused. Slash commands are accepted in one-shot mode too, but `/yolo` has no later turn to affect before that process exits. `/learn`, `/lessons` and `/forget` still operate on the configured project's persistent store in one-shot mode.
 - **The backend must call tools.** `llamacpp_server` (`-c qwen36`), `openai_compat` and `echo` can. `transformers` and `llamacpp` stop before the model loads, with `error: The <name> backend cannot call tools, ...`.
 - **Which programs.** `agent.workspace.allowed_commands`: `python`, `node`, `npm`, `npx` and `dotnet` by default. They run without a shell, with a time limit, an output cap and a scrubbed environment ([`commands.md`](agent/commands.md)). For which paths the file tools refuse, see [`workspace.md`](agent/workspace.md).
 - **Approval is the safety boundary for commands.** The folder confines the file tools, but an approved program runs with your permissions and can reach anything you can: `python -c ...`, an npm script, or a file the model wrote earlier. Read each command, and the files it will run, before you answer `y`.

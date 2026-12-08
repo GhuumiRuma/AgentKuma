@@ -13,6 +13,8 @@ import pytest
 from typer import BadParameter
 from typer.testing import CliRunner
 
+from ghuumi.agent.chat import ChatAgent
+from ghuumi.agent.lessons import LessonStore
 from ghuumi.cli import _build_overrides, _configure_agent_access, _load, app, main
 from ghuumi.core.config import GhuumiConfig
 from ghuumi.eval.benchmarks import runner
@@ -141,6 +143,51 @@ def test_chat_flags_beat_the_profiles_thinking_preset(scratch_dir: Path) -> None
     assert "max_tokens=4000, temperature=1.0." in preset
     flags = run_cli("chat", "-c", str(profile), "-q", "hello", "--think", "-t", "0.2", "--max-tokens", "50")
     assert "max_tokens=50, temperature=0.2." in flags
+
+
+async def test_eval_can_toggle_only_the_project_lesson_context(
+    echo_config: GhuumiConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghuumi.eval.harness import run_eval
+
+    project = tmp_path / "project"
+    project.mkdir()
+    data_home = tmp_path / "data"
+    monkeypatch.setattr("ghuumi.agent.lessons.default_lessons_dir", lambda: data_home)
+    LessonStore(project).add("This project uses Windows PowerShell 5.1.")
+    echo_config.agent.workspace.root = str(project)
+    suite = tmp_path / "held-out.jsonl"
+    suite.write_text(
+        '{"prompt":"Name the shell.","must_include":["PowerShell"],"max_tokens":16}\n',
+        encoding="utf-8",
+    )
+    observed: list[str | None] = []
+    prepare = ChatAgent.prepare
+
+    def observe(
+        self,
+        messages,
+        *,
+        extra_context=None,
+        reference_context=None,
+        reserve_tokens=None,
+    ):
+        observed.append(reference_context)
+        return prepare(
+            self,
+            messages,
+            extra_context=extra_context,
+            reference_context=reference_context,
+            reserve_tokens=reserve_tokens,
+        )
+
+    monkeypatch.setattr(ChatAgent, "prepare", observe)
+    await run_eval(echo_config, suite=str(suite), use_project_lessons=True)
+    await run_eval(echo_config, suite=str(suite), use_project_lessons=False)
+    assert "PowerShell 5.1" in (observed[0] or "")
+    assert observed[1] is None
 
 
 def test_bench_list_names_every_benchmark() -> None:
