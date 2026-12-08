@@ -11,9 +11,12 @@
 `ChatAgent(backend, config, *, approver=None)` wraps a `Backend` and a `GhuumiConfig`. Each `complete()` or `stream()` call runs these steps:
 
 1. **Resolve parameters.** `resolve_params(**overrides)` layers `config.generation`, then `config.thinking_mode` (only when thinking resolves on), then the per-call overrides.
-2. **Prepare the prompt.** `prepare(messages, extra_context=..., reserve_tokens=params.max_tokens)` does four things:
+2. **Prepare the prompt.** `prepare(messages, extra_context=..., reference_context=..., reserve_tokens=params.max_tokens)` does four things:
    - builds the system prompt (`agent\prompt.py`), including any reference packs (`agent\knowledge.py`);
    - forces exactly one system message, at index 0;
+   - if a caller supplies `reference_context`, escapes it, labels it as
+     untrusted and prepends it to the latest user message rather than the system
+     prompt (terminal project lessons use this path);
    - with `agent.knowledge_indexes` set, adds the documentation passages that best match the question to the start of the latest user message (`agent\doc_index.py`);
    - trims the history with the configured memory policy (`agent\memory.py`) to fit the budget. If the passages still do not fit, it halves them until they do, or leaves them out.
 
@@ -44,9 +47,9 @@ The agent stores no conversation. Its state is set in `__init__`:
 | Caller | Uses | Per-call overrides passed |
 |---|---|---|
 | `src\ghuumi\server\app.py` / `routes_chat.py` | `complete()` and `stream()`; `describe()` for `GET /v1/info`. No approver, so only read-only tools are offered. | The request's sampling fields (`ChatCompletionRequest.generation_overrides()`). |
-| `src\ghuumi\cli.py` (`ghuumi chat`) | `stream(..., approver=_approve)` with the terminal y/N prompt. | sampling flags |
+| `src\ghuumi\cli.py` (`ghuumi chat`) | `stream()` with the terminal y/N prompt; reloads the configured project's lessons for every turn. | sampling flags and `reference_context` |
 | `src\ghuumi\server\routes_chat.py` (`serve` / `app`) | For tool-enabled streaming only: `state.request_agent(request approver)`; plain API calls keep the shared no-approver agent. | HTTP generation fields |
-| `src\ghuumi\eval\harness.py` (`ghuumi eval`) | `complete()`, no approver. | `temperature=0.0`, plus `max_tokens` from the case. |
+| `src\ghuumi\eval\harness.py` (`ghuumi eval`) | `complete()`, no approver; optional project lessons when `--workspace` is supplied. | `temperature=0.0`, plus `max_tokens` from the case and optional `reference_context`. |
 | `src\ghuumi\eval\benchmarks\runner.py` (`ghuumi bench run`) | `resolve_params()`; `prepare()` only with `--use-agent-prompt`. No approver. | `thinking`, `thinking_budget`, `temperature`. It calls the backend directly. |
 
 ## Why it exists
@@ -62,7 +65,7 @@ The agent stores no conversation. Its state is set in `__init__`:
   - Reasoning models are tuned to decode differently when they think. `configs\qwen36.yaml` uses Qwen's recommended presets (its comments cite the model card): temperature 0.7 and `top_p` 0.8 without thinking, 1.0 and 0.95 with it.
   - A single `generation` block cannot serve both modes. So `thinking_mode` holds the thinking preset, and it applies only when thinking is on.
 - **`resolve_params` is public** so that the benchmark runner decodes exactly the way chat does. A benchmark score is only meaningful for the configuration that users actually run.
-- **`prepare` is public and changes nothing** outside its result (it only reads the documentation indexes and logs), so that tests can assert on the exact prompt without running a model. That is the fastest way to catch the bug class "the model is fine, but the prompt is wrong".
+- **`prepare` is public and changes nothing** outside its result (it only reads the supplied reference plus documentation indexes and logs), so that tests can assert on the exact prompt without running a model. That is the fastest way to catch the bug class "the model is fine, but the prompt is wrong".
 - **The approver comes from the caller.** Terminal, web and desktop supply one
   explicitly. Evals and plain API clients do not, so the loop withholds side
   effects rather than guessing.
@@ -218,10 +221,10 @@ flowchart TD
 | `ChatAgent` | `ChatAgent(backend: Backend, config: GhuumiConfig, *, approver: Approver \| None = None)` | Builds `memory = get_policy(config.agent.memory_policy)` (an unknown name logs a warning and falls back to `sliding_window`) and `tools = ToolBelt(config.agent.enabled_tools, workspace=config.agent.workspace, approver=approver)`, reads every `config.agent.knowledge_files` pack (`ConfigError` for an unreadable or invalid one), and opens every `config.agent.knowledge_indexes` index with `open_index` (`ConfigError` for a missing or invalid one). An unknown tool name raises `RegistryError`. Without an `approver`, tools that change things and the project-folder tools are withheld, with a warning; with one, a project-folder tool with no `agent.workspace.root`, or a root that is not a folder, raises `ConfigError`. With tools left to offer, it calls `backend.check_tools(specs)`, which raises `ConfigError` for a backend that cannot call tools. Never loads the backend, so callers build it before `backend.load()`. |
 | `ChatAgent.with_approver` | `with_approver(approver, *, action_lock=None, force_approval_names=()) -> ChatAgent` | Request-scoped policy clone used by the web server. It does not reload the backend or reconnect MCP servers. |
 | `ChatAgent.backend`, `.config`, `.memory`, `.tools`, `.knowledge`, `.indexes` | attributes | The wrapped `Backend`, the `GhuumiConfig`, the `MemoryPolicy`, the `ToolBelt`, the list of `KnowledgePack`s and the list of `DocIndex`es. |
-| `ChatAgent.prepare` | `prepare(messages: Sequence[Message], *, extra_context: str \| None = None, reserve_tokens: int \| None = None) -> list[Message]` | Changes nothing outside its result. Returns `memory.apply(ensure_system_message(messages, build_system_prompt(...)), budget, backend.count_tokens)`, repaired by `_keep_well_formed()` so that tool calls and results still pair up and the latest request is kept (see "The history budget"). The last system-prompt section, "Relevant context:", holds the reference packs cut to `agent.max_knowledge_chars` (`reference_context()`), then `extra_context`. With indexes, `_apply_memory` first puts the passages from `find_passages` at the start of the latest user message, as an `excerpt_block` of at most `agent.max_retrieved_chars`, and halves that limit until the trimmed prompt fits the budget; `build_system_prompt` adds `EXCERPTS_RULE`. With `agent.expertise` or packs configured, a prompt still over the budget after trimming raises `ContextLengthExceededError`. `reserve_tokens` defaults to `config.generation.max_tokens`; at most half the window is reserved. |
+| `ChatAgent.prepare` | `prepare(messages: Sequence[Message], *, extra_context: str \| None = None, reference_context: str \| None = None, reserve_tokens: int \| None = None) -> list[Message]` | Changes nothing outside its result. Returns `memory.apply(ensure_system_message(messages, build_system_prompt(...)), budget, backend.count_tokens)`, repaired by `_keep_well_formed()` so that tool calls and results still pair up and the latest request is kept (see "The history budget"). The last system-prompt section, "Relevant context:", holds reference packs and `extra_context`. `reference_context`, by contrast, is control-token-escaped and prepended to the latest **user** message with an untrusted-data notice. With indexes, `_apply_memory` also puts matching documentation passages before that question and halves the limit until the trimmed prompt fits. An over-budget prompt with expertise, packs or caller references raises `ContextLengthExceededError`. `reserve_tokens` defaults to `config.generation.max_tokens`; at most half the window is reserved. |
 | `ChatAgent.resolve_params` | `resolve_params(**overrides) -> GenerationParams` | Applies the precedence above. `overrides` are `GenerationParams` field names. `None` values are ignored. Values are not re-validated (`model_copy`). An unknown name is attached to the copy but never sent. |
-| `ChatAgent.complete` | `async complete(messages: Sequence[Message], *, extra_context: str \| None = None, transcript: list[Message] \| None = None, **overrides) -> ChatResult` | Without tools: resolves, prepares, trims `max_tokens` to the room left in the window, and calls `backend.generate()`; logs `completed: ...`. With tools: runs the `stream()` loop and gathers it into one `ChatResult` (text, thoughts, the final finish reason, the summed usage). Appends the turn's messages to `transcript` when given. Errors propagate. |
-| `ChatAgent.stream` | `async stream(messages: Sequence[Message], *, extra_context: str \| None = None, transcript: list[Message] \| None = None, **overrides) -> AsyncIterator[StreamChunk]` | Async generator. Resolves, prepares and trims `max_tokens` like `complete()`. Without tools it re-yields `backend.stream()` chunks unchanged; with tools it runs the tool loop, yielding text, `tool_calls` and `tool_result` chunks, then exactly one finish chunk. Appends the turn's messages to `transcript` when given. Logs `streamed: ...` on exhaustion. |
+| `ChatAgent.complete` | `async complete(messages: Sequence[Message], *, extra_context: str \| None = None, reference_context: str \| None = None, transcript: list[Message] \| None = None, **overrides) -> ChatResult` | Without tools: resolves, prepares, trims `max_tokens` to the room left in the window, and calls `backend.generate()`; logs `completed: ...`. With tools: runs the `stream()` loop and gathers it into one `ChatResult` (text, thoughts, the final finish reason, the summed usage). Appends the turn's messages to `transcript` when given. Errors propagate. |
+| `ChatAgent.stream` | `async stream(messages: Sequence[Message], *, extra_context: str \| None = None, reference_context: str \| None = None, transcript: list[Message] \| None = None, **overrides) -> AsyncIterator[StreamChunk]` | Async generator. Resolves, prepares and trims `max_tokens` like `complete()`, placing `reference_context` in the latest user message on every tool round. Without tools it re-yields `backend.stream()` chunks unchanged; with tools it runs the tool loop. |
 | `ChatAgent.describe` | `describe() -> dict` | Keys: `backend` (`backend.info().model_dump()`), `memory_policy` (the resolved policy's name), `max_history_tokens`, `tools` (the offered tool names; withheld ones are left out), `expertise`, `knowledge_topics` (the packs' topics), `index_topics` (the documentation indexes' topics), `generation` (full dump) and `thinking_mode` (non-`None` fields only). Served as `agent` in `GET /v1/info` once the backend has loaded. |
 
 ## How to use it
@@ -389,7 +392,14 @@ result = await agent.backend.generate(messages, item)
 
 ### Add context before generation (RAG)
 
-Documentation folders are built in: index one with `ghuumi learn` and list it in `agent.knowledge_indexes`, and `prepare()` adds the passages that match each question ([doc_index.md](doc_index.md)). For other sources, retrieve in the caller and pass `extra_context=`. To retrieve over the history itself, write a `MemoryPolicy` (`agent\memory.md`). Either way, backends stay unaware of it.
+Documentation folders are built in: index one with `ghuumi learn` and list it
+in `agent.knowledge_indexes`, and `prepare()` adds the passages that match each
+question ([doc_index.md](doc_index.md)). Pass trusted, caller-level prompt
+policy through `extra_context`. Pass bounded external or user-supplied
+reference data through `reference_context`, so it remains a labeled user
+message rather than system instructions. To retrieve over the history itself,
+write a `MemoryPolicy` (`agent\memory.md`). Either way, backends stay unaware of
+it.
 
 ### Add a tool
 

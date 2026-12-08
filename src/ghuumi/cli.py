@@ -477,10 +477,12 @@ async def _chat_loop(cfg: Any, single_prompt: str | None, overrides: dict[str, A
     from rich.text import Text
 
     from ghuumi.agent.chat import ChatAgent
+    from ghuumi.agent.lessons import LessonStore, LessonStoreError
     from ghuumi.agent.slash import SlashCommandError, SlashSession, parse_slash_command
     from ghuumi.core.registry import BACKENDS
     from ghuumi.core.types import Message
 
+    lesson_store: LessonStore | None = None
     commands = SlashSession()
 
     async def approve(request: Any) -> bool:
@@ -494,6 +496,9 @@ async def _chat_loop(cfg: Any, single_prompt: str | None, overrides: dict[str, A
         # Before load: a bad knowledge pack, tool name or project folder fails
         # with nothing to release. The terminal can ask, so it is the approver.
         agent = ChatAgent(backend, cfg, approver=approve)
+        if cfg.agent.workspace.root is not None:
+            lesson_store = LessonStore(cfg.agent.workspace.root)
+            commands.lesson_store = lesson_store
         await backend.load()
 
     info = backend.info()
@@ -510,6 +515,13 @@ async def _chat_loop(cfg: Any, single_prompt: str | None, overrides: dict[str, A
     history: list[Message] = []
 
     async def ask(question: str) -> None:
+        try:
+            reference_context = (
+                lesson_store.reference_context() if lesson_store is not None else None
+            )
+        except LessonStoreError as exc:
+            console.print(f"[red]{escape(str(exc))}[/]")
+            return
         history.append(Message.user(question))
         console.print()
         turn: list[Message] = []
@@ -520,7 +532,12 @@ async def _chat_loop(cfg: Any, single_prompt: str | None, overrides: dict[str, A
         # reading before generation finishes. Thoughts print dimmed; they are
         # never added to the history sent back to the model. Both are untrusted
         # text, so control characters are spelled out.
-        async for chunk in agent.stream(history, transcript=turn, **overrides):
+        async for chunk in agent.stream(
+            history,
+            reference_context=reference_context,
+            transcript=turn,
+            **overrides,
+        ):
             if chunk.reasoning:
                 if not thinking:
                     console.print("[dim italic]thinking…[/]")
@@ -570,13 +587,19 @@ async def _chat_loop(cfg: Any, single_prompt: str | None, overrides: dict[str, A
                     console.print(f"[red]{escape(str(exc))}[/]")
                     return
                 if result.message:
-                    console.print(Text(result.message, style="yellow" if commands.auto_approve else "dim"))
+                    console.print(
+                        Text(
+                            _visible(result.message),
+                            style="yellow" if commands.auto_approve else "dim",
+                        )
+                    )
                 return
             await ask(single_prompt)
             return
 
         console.print(
-            "[dim]Type your message. /help lists commands, /reset clears history, /exit quits.[/]\n"
+            "[dim]Type your message. /help lists commands, /learn saves a project "
+            "convention, /reset clears history, /exit quits.[/]\n"
         )
         while True:
             try:
@@ -602,7 +625,7 @@ async def _chat_loop(cfg: Any, single_prompt: str | None, overrides: dict[str, A
                     history.clear()
                 if result.message:
                     style = "yellow" if result.action == "yolo" and result.auto_approve else "dim"
-                    console.print(Text(result.message, style=style))
+                    console.print(Text(_visible(result.message), style=style))
                 continue
             await ask(question)
     finally:
@@ -768,6 +791,17 @@ def evaluate(
     adapter: str = typer.Option(None, "--adapter"),
     suite: str = typer.Option("smoke", "--suite", "-s", help="smoke | speed | jsonl file path"),
     output: str = typer.Option(None, "--output", "-o", help="Write results to this JSON file."),
+    workspace: str = typer.Option(
+        None,
+        "--workspace",
+        "-w",
+        help="Project whose saved terminal lessons are added as reference data.",
+    ),
+    project_lessons: bool = typer.Option(
+        True,
+        "--project-lessons/--no-project-lessons",
+        help="Include saved terminal lessons for the configured project.",
+    ),
 ) -> None:
     """Measure latency, throughput, and answer quality."""
     import asyncio
@@ -775,7 +809,16 @@ def evaluate(
     from ghuumi.eval.harness import run_eval
 
     cfg = _load(config, backend=backend, model=model, adapter=adapter)
-    asyncio.run(run_eval(cfg, suite=suite, output=output))
+    if workspace is not None:
+        cfg.agent.workspace.root = str(Path(workspace).expanduser().resolve())
+    asyncio.run(
+        run_eval(
+            cfg,
+            suite=suite,
+            output=output,
+            use_project_lessons=project_lessons,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------

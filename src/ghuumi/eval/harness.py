@@ -153,17 +153,27 @@ def load_suite(suite: str) -> tuple[str, list[Case]]:
     return path.stem, cases
 
 
-async def run_eval(config: GhuumiConfig, *, suite: str = "smoke", output: str | None = None) -> EvalResult:
+async def run_eval(
+    config: GhuumiConfig,
+    *,
+    suite: str = "smoke",
+    output: str | None = None,
+    use_project_lessons: bool = True,
+) -> EvalResult:
     """Run a suite against a configured backend and report the results."""
     from rich.console import Console
     from rich.markup import escape
     from rich.table import Table
 
     from ghuumi.agent.chat import ChatAgent
+    from ghuumi.agent.lessons import LessonStore
     from ghuumi.core.registry import BACKENDS
 
     console = Console()
     suite_name, cases = load_suite(suite)
+    reference_context = None
+    if use_project_lessons and config.agent.workspace.root:
+        reference_context = LessonStore(config.agent.workspace.root).reference_context()
 
     backend = BACKENDS.create(config.backend.name, config.backend)
     # Before load: a bad knowledge pack or tool name fails with nothing to release.
@@ -182,7 +192,10 @@ async def run_eval(config: GhuumiConfig, *, suite: str = "smoke", output: str | 
             # means re-running gives a different score, and you can no longer
             # attribute a change to your edit rather than to luck.
             result = await agent.complete(
-                [Message.user(case.prompt)], temperature=0.0, max_tokens=case.max_tokens
+                [Message.user(case.prompt)],
+                reference_context=reference_context,
+                temperature=0.0,
+                max_tokens=case.max_tokens,
             )
             text = result.message.content
             low = text.lower()
