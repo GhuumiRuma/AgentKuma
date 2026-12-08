@@ -25,7 +25,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ghuumi.agent.doc_index import excerpt_block, find_passages, open_index, with_excerpts
 from ghuumi.agent.knowledge import load_pack, reference_context
@@ -48,6 +48,9 @@ from ghuumi.core.types import (
 )
 
 logger = get_logger(__name__)
+
+if TYPE_CHECKING:
+    from ghuumi.agent.workspace import Workspace
 
 
 class ChatAgent:
@@ -157,6 +160,7 @@ class ChatAgent:
         *,
         action_lock: Any = None,
         force_approval_names: Sequence[str] = (),
+        workspace: Workspace | None = None,
     ) -> ChatAgent:
         """Clone this agent for one request without mutating the shared tool belt."""
         clone = object.__new__(type(self))
@@ -165,6 +169,7 @@ class ChatAgent:
             approver,
             action_lock=action_lock,
             force_approval_names=force_approval_names,
+            workspace=workspace,
         )
         clone._specs = clone.tools.specs() if clone.tools else None
         clone._tool_tokens = (

@@ -16,9 +16,10 @@
 
 `ui\app.js` turns the static shell in `ui\index.html` into a chat client. The server serves it at `/static/app.js`. It is a classic (non-module) script loaded at the end of `<body>`, and it starts on `DOMContentLoaded` (line 604). It:
 
-- keeps the conversation in `state.messages` and saves the last 100 user,
-  assistant and error messages to `localStorage["ghuumi.messages"]` (local
-  command notices and YOLO state are page-only);
+- keeps the active conversation in `state.messages` and named sessions,
+  references and workspace IDs in `localStorage["ghuumi.sessions"]` (the old
+  `ghuumi.messages` key is migrated once; local command notices and YOLO state
+  remain page-only);
 - sends every turn to `POST /v1/chat/completions` with `stream: true` and parses the Server-Sent Events itself;
 - shows thoughts (`delta.reasoning_content`) in a collapsible **Thinking…** panel above the answer. The answer (`delta.content`) renders as escape-first markdown;
 - turns the Think pill, the thinking-budget slider and **Use the model's tuned settings** into request fields;
@@ -33,6 +34,18 @@
   from its exact server summary, and resolves normal actions through
   `POST /v1/approvals/<id>`;
 - sends a session-only bearer key when the server requires one.
+
+The integration client now also:
+
+- stores named, exportable sessions in `localStorage["ghuumi.sessions"]`;
+- selects discovered workspaces and displays Git/GitHub status;
+- attaches file, issue and pull-request references;
+- renders slash commands (`/new`, `/rename`, `/clear`, `/repo`, `/files`,
+  `/tools`, `/help`);
+- requests opt-in inline continuations from `POST /v1/completions` and accepts
+  one with Tab;
+- adds copy/explain/apply actions to fenced code; Apply opens a review dialog
+  and streams a same-tab approval through `/v1/workspaces/apply`.
 
 It only ever talks to its own origin, through absolute paths (`/v1/…`).
 
@@ -301,7 +314,7 @@ The server also sends a `hint` with Ghuumi errors (for example "Retry in a few s
 
 | Key | Store | Value |
 |---|---|---|
-| `ghuumi.messages` | `localStorage` | JSON array of the last 100 stored messages (shapes above), saved after every turn |
+| `ghuumi.sessions` | `localStorage` | Active ID plus named sessions, each with up to 100 stored messages, references and workspace choice |
 
 That is the only key. The Think state, sliders, tuned-settings box, budget and system prompt reset on reload. Think then re-reads the profile default.
 
@@ -491,7 +504,7 @@ if (evt.error) throw new Error([evt.error.message, evt.error.hint].filter(Boolea
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Page renders unstyled | `styles.css` served as `text/plain`. Python takes MIME types from the Windows registry, where some installers map `.css`/`.js` to `text/plain`, and browsers refuse such a stylesheet. `app.js` would still run: it is a classic script and the server sends no `nosniff`. A module script or `nosniff` would block it too. | Pinned in `src\ghuumi\server\app.py:46-47` and tested by `test_ui_assets_are_served_with_browser_safe_types`. Check with `(Invoke-WebRequest http://127.0.0.1:8790/static/styles.css).Headers['Content-Type']`; expect `text/css; charset=utf-8`. |
-| Stuck at "connecting…"; Send does nothing; chips are dead | The script never initialized: a corrupt `ghuumi.messages` (line 36 throws), or an id renamed in `index.html` (a `$()` returns null and `init()` throws) | Read the DevTools console. Run `localStorage.removeItem("ghuumi.messages")`, or restore the id. |
+| Stuck at "connecting…"; Send does nothing; chips are dead | The script never initialized because an id renamed in `index.html` (a `$()` returns null and `init()` throws), or another uncaught client error occurred. Invalid session JSON is ignored and migrated safely. | Read the DevTools console. Restore the id; if session state is unusable, remove `ghuumi.sessions`. |
 | Red dot, "server unreachable" | `/v1/info` could not be fetched or parsed (server down or restarting), or something inside `refreshInfo()` threw; one `catch` covers it all | Check the server, then the console |
 | Red dot, "load failed", the error shown in the hint | The backend failed to load, and the server does not retry. Chat returns 503 `Backend failed to load: …`. | Fix the cause and restart, or **Load model** a working backend; a successful swap clears the error |
 | "loading model…" for minutes | First run downloading weights, or a large load. A chat request waits up to 600 s, then gets 503 `Backend is still loading.` | Wait; watch the server log |

@@ -16,7 +16,7 @@ import time
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ghuumi.core.types import ChatResult, Message, Role
 
@@ -40,6 +40,24 @@ class ChatMessageIn(BaseModel):
         )
 
 
+class ChatReferenceIn(BaseModel):
+    """One explicitly attached workspace or GitHub context item."""
+
+    kind: Literal["file", "issue", "pull"]
+    path: str | None = Field(default=None, max_length=1024)
+    number: int | None = Field(default=None, ge=1, le=2_000_000_000)
+
+    @model_validator(mode="after")
+    def _one_target(self) -> ChatReferenceIn:
+        if self.kind == "file" and self.path is not None and self.number is None:
+            return self
+        if self.kind != "file" and self.path is None and self.number is not None:
+            return self
+        raise ValueError(
+            "file references need path; issue and pull references need number"
+        )
+
+
 class ChatCompletionRequest(BaseModel):
     """Inbound `/v1/chat/completions` body.
 
@@ -57,6 +75,10 @@ class ChatCompletionRequest(BaseModel):
     # Ghuumi-only. The normal OpenAI-compatible path stays tool-free unless the
     # same-origin web client explicitly opts in and can prove its client identity.
     enable_tools: bool = False
+    # Ghuumi-only, same-origin context attached by the workspace UI. References
+    # are resolved by the server and appended to a user message, never to the
+    # privileged system prompt.
+    references: list[ChatReferenceIn] = Field(default_factory=list, max_length=12)
     # Session opt-in used by the UI's /yolo command. It has an effect only when
     # enable_tools is true, and never adds tools to an otherwise tool-free chat.
     auto_approve_tools: bool = False
@@ -229,6 +251,29 @@ class HealthResponse(BaseModel):
 
 class ApprovalDecision(BaseModel):
     approved: bool
+
+
+class WorkspaceSelectionIn(BaseModel):
+    workspace_id: str = Field(pattern=r"^[a-f0-9]{20}$")
+
+
+class WorkspaceWriteIn(BaseModel):
+    path: str = Field(min_length=1, max_length=1024)
+    content: str = Field(max_length=8_388_608)
+
+
+class InlineCompletionIn(BaseModel):
+    prefix: str = Field(default="", max_length=32_000)
+    suffix: str = Field(default="", max_length=16_000)
+    path: str | None = Field(default=None, max_length=1024)
+    language: str | None = Field(default=None, max_length=80)
+    max_tokens: int = Field(default=128, ge=16, le=512)
+
+    @model_validator(mode="after")
+    def _has_context(self) -> InlineCompletionIn:
+        if not self.prefix and not self.path:
+            raise ValueError("prefix or path is required")
+        return self
 
 
 class ErrorBody(BaseModel):

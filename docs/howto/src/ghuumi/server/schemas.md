@@ -22,6 +22,11 @@ This file defines the **published** HTTP contract, separately from the internal 
   receive approval events; `auto_approve_tools` is a separate, session-scoped
   UI field that replaces the wait only after the action is prepared.
   `ApprovalDecision` validates the final `{approved: bool}` reply.
+- `ChatReferenceIn` validates file/issue/pull attachments; a chat request accepts
+  at most 12 in `references`.
+- `WorkspaceSelectionIn`, `WorkspaceWriteIn` and `InlineCompletionIn` define the
+  interactive integration routes. The completion request requires a prefix or
+  file path and caps generation at 512 tokens.
 
 v0.2 adds:
 

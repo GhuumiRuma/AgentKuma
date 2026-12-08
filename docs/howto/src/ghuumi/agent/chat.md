@@ -24,7 +24,9 @@
    `with_approver()` returns a request-local shallow agent that shares the
    backend, knowledge and tool instances, but has a distinct `ToolBelt.approver`,
    action lock and forced-approval set. Every invocation passes the backend
-   tool-call ID into `ApprovalRequest.call_id` for the web status flow.
+   tool-call ID into `ApprovalRequest.call_id` for the web status flow. A
+   selected workspace can be supplied so only workspace-bound tools are
+   reconstructed for that request.
 5. **Log.** It writes one INFO line on the `agent.chat` logger with token counts and timing.
 
 The agent stores no conversation. Its state is set in `__init__`:
@@ -399,7 +401,12 @@ Set `supports_tools = True`, accept the `tools` argument in `_generate()` and `_
 
 ### Let another interface approve
 
-Pass `approver=` an async function that takes an `ApprovalRequest` and returns `True` only for a yes (`agent\tools.md`). It must show the user `request.summary` (the path and diff, or the program and arguments) before asking. The server and the UI have no approver yet, because an approval needs a round-trip: the stream would pause until the browser answers.
+Pass `approver=` an async function that takes an `ApprovalRequest` and returns
+`True` only for a yes (`agent\tools.md`). It must show the user
+`request.summary` before asking. Terminal chat asks synchronously. The server's
+`ApprovalBroker` implements the round trip: it pauses that stream, emits the
+summary to the same-origin tab, and resolves once through
+`POST /v1/approvals/<id>`.
 
 ## Failure modes
 

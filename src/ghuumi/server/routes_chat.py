@@ -28,19 +28,27 @@ import re
 import secrets
 import time
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ghuumi import __version__
+from ghuumi.agent.repository import build_reference_context
 from ghuumi.agent.slash import slash_command_specs
-from ghuumi.agent.tools import ApprovalRequest
+from ghuumi.agent.tools import ApprovalRequest, Approver
 from ghuumi.core.config import canonical_http_origin
-from ghuumi.core.errors import AuthError, ForbiddenError, GhuumiError, RequestError
+from ghuumi.core.errors import (
+    AuthError,
+    ForbiddenError,
+    GhuumiError,
+    RequestError,
+    ToolError,
+)
 from ghuumi.core.logging import get_logger
 from ghuumi.core.registry import BACKENDS, TOOLS
+from ghuumi.core.types import Role
 from ghuumi.server.app import AppState
 from ghuumi.server.schemas import (
     ApprovalDecision,
@@ -81,12 +89,29 @@ async def require_auth(
 
 def require_tool_client(client_id: str | None, request: Request) -> str:
     """Validate the random tab token and exact trusted browser origin."""
+    return _require_browser_client(client_id, request, allow_referer=False)
+
+
+def require_integration_client(client_id: str | None, request: Request) -> str:
+    """Validate integration reads, accepting a same-origin browser referrer."""
+    return _require_browser_client(client_id, request, allow_referer=True)
+
+
+def _require_browser_client(
+    client_id: str | None, request: Request, *, allow_referer: bool
+) -> str:
     if client_id is None or _CLIENT_ID.fullmatch(client_id) is None:
         raise RequestError(
             "Tool-enabled chat needs a valid X-Ghuumi-Client header.",
             hint="Generate a cryptographically random token for this browser tab.",
         )
     raw_origin = request.headers.get("origin")
+    if not raw_origin and allow_referer:
+        referer = request.headers.get("referer")
+        if referer:
+            parsed = urlsplit(referer)
+            if parsed.scheme and parsed.netloc:
+                raw_origin = f"{parsed.scheme}://{parsed.netloc}"
     if not raw_origin:
         raise ForbiddenError(
             "Tool actions require a browser Origin header from a trusted Ghuumi UI."
@@ -126,20 +151,40 @@ async def chat_completions(
     overrides = body.generation_overrides()
     messages = body.to_domain()
     client_id = None
-    if body.enable_tools:
-        if not body.stream:
-            raise RequestError(
-                "Tool-enabled chat requires streaming so approval events can be displayed.",
-                hint='Send "stream": true and handle ghuumi approval events.',
-            )
+    workspace = None
+    if body.enable_tools and not body.stream:
+        raise RequestError(
+            "Tool-enabled chat requires streaming so approval events can be displayed.",
+            hint='Send "stream": true and handle ghuumi approval events.',
+        )
+    if body.enable_tools or body.references:
         client_id = require_tool_client(x_ghuumi_client, request)
-        if not state.tool_access()["available"]:
+        workspace = state.workspaces.for_client(client_id)
+    if body.enable_tools and not state.tool_access()["available"]:
+        raise RequestError(
+            "This server has no approved workspace tools.",
+            hint=(
+                "Restart with --workspace DIR, and add --mcp-file or --shell when needed."
+            ),
+        )
+    if body.references:
+        if workspace is None:
             raise RequestError(
-                "This server has no approved workspace tools.",
-                hint=(
-                    "Restart with --workspace DIR, and add --mcp-file or --shell when needed."
-                ),
+                "Workspace references need an approved project folder.",
+                hint="Restart with --workspace DIR and attach a file from that UI.",
             )
+        try:
+            attached = await build_reference_context(workspace, body.references)
+        except ToolError as exc:
+            raise RequestError(exc.message, hint=exc.hint) from exc
+        for index in range(len(messages) - 1, -1, -1):
+            if messages[index].role == Role.USER:
+                messages[index] = messages[index].model_copy(
+                    update={"content": f"{messages[index].content}\n\n{attached}"}
+                )
+                break
+        else:
+            raise RequestError("Workspace references need a user message.")
 
     if body.stream:
         return StreamingResponse(
@@ -150,6 +195,7 @@ async def chat_completions(
                 request,
                 enable_tools=body.enable_tools,
                 client_id=client_id,
+                workspace=workspace,
                 auto_approve_tools=body.auto_approve_tools,
             ),
             media_type="text/event-stream",
@@ -182,6 +228,7 @@ async def _stream_sse(
     *,
     enable_tools: bool,
     client_id: str | None,
+    workspace: Any,
     auto_approve_tools: bool,
 ) -> AsyncIterator[str]:
     """Render model chunks and request-scoped approval events as SSE."""
@@ -205,6 +252,7 @@ async def _stream_sse(
         agent: Any
         if enable_tools:
             assert client_id is not None
+            approver: Approver
             if auto_approve_tools:
                 async def approver(action_request: ApprovalRequest) -> bool:
                     """Auto-run one already-prepared action and leave a visible audit event."""
@@ -230,7 +278,7 @@ async def _stream_sse(
                 approver = state.approvals.approver(
                     client_id=client_id, request_id=request_id, events=events
                 )
-            agent = state.request_agent(approver)
+            agent = state.request_agent(approver, workspace=workspace)
         else:
             agent = state.agent
             if agent is None:
@@ -472,7 +520,9 @@ async def healthz(request: Request) -> JSONResponse:
     merely slow to warm up; `status` distinguishes the states.
     """
     state = get_state(request)
-    status = "error" if state.load_error else ("ok" if state.ready else "loading")
+    status: Literal["error", "ok", "loading"] = (
+        "error" if state.load_error else ("ok" if state.ready else "loading")
+    )
     body = HealthResponse(
         status=status,
         version=__version__,

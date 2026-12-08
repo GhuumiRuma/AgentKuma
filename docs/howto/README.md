@@ -46,6 +46,7 @@ One page per file. Each page answers the same seven questions: what it does, why
 | `agent/doc_chunks.py` | [page](src/ghuumi/agent/doc_chunks.md) | A documentation format converts badly; adding a format |
 | `agent/tools.py` | [page](src/ghuumi/agent/tools.md) | **Adding a capability the model can call** |
 | `agent/workspace.py` | [page](src/ghuumi/agent/workspace.md) | The project folder: what the agent may list, read, create and edit |
+| `agent/repository.py` | [page](src/ghuumi/agent/repository.md) | Git context and `gh`-backed issue/PR integrations |
 | `agent/apps.py` | [page](src/ghuumi/agent/apps.md) | `scaffold_app`: starter projects of several kinds |
 | `agent/mcp.py` | [page](src/ghuumi/agent/mcp.md) | MCP client: tools from any MCP server, each call approved by you |
 | `agent/commands.py` | [page](src/ghuumi/agent/commands.md) | Which programs the agent may run, and how they are contained |
@@ -59,6 +60,7 @@ One page per file. Each page answers the same seven questions: what it does, why
 | `server/app.py` | [page](src/ghuumi/server/app.md) | Startup, lifecycle, metrics, concurrency limits |
 | `server/schemas.py` | [page](src/ghuumi/server/schemas.md) | Changing the public API contract |
 | `server/routes_chat.py` | [page](src/ghuumi/server/routes_chat.md) | **Every HTTP endpoint, documented** |
+| `server/routes_integrations.py` | [page](src/ghuumi/server/routes_integrations.md) | Workspace discovery, GitHub context, references, completion and apply |
 | `server/education.py` | [page](src/ghuumi/server/education.md) | A bar on the Education page looks wrong or is missing |
 | `server/routes_education.py` | [page](src/ghuumi/server/routes_education.md) | `GET /v1/education`: the newest benchmark results per area |
 

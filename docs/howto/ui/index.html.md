@@ -44,6 +44,15 @@ The action-aware shell adds:
 - `#sidebar-toggle`, `#sidebar-close` and `#sidebar-backdrop`, which expose the
   sidebar (including tool opt-in and API-key controls) at narrow widths.
 
+The integration shell also declares:
+
+- named-chat controls (`#chat-list`, New/Rename/Export);
+- workspace and Git discovery (`#workspace-select`, branch/change summary);
+- GitHub repository, issue and pull-request tabs;
+- attached-context chips and the file-reference popover;
+- inline completion preview and accept/discard controls;
+- an accessible `<dialog>` for reviewing code application into a workspace file.
+
 What v0.2 changed (`git --no-pager diff ui\index.html`):
 
 | Change | Lines |
@@ -79,7 +88,10 @@ The three UI files share DOM ids without a compiler. The Python suite checks
 their MIME types and the live approval API; `node --check` and the design
 detector are the lightweight checks for the browser client.
 
-1. **Ids are `app.js`'s contract.** The file declares 38 ids, and `app.js` looks up 33 of them by name with `$()`. The other five exist for layout only: `#app`, `#sidebar`, `#main` and `#composer` are styled by id, and `#model-facts` is used by neither file (`.kv` styles it).
+1. **Ids are `app.js`'s contract.** The shell now includes the chat, workspace,
+   GitHub, context, completion and apply-dialog controls in addition to the
+   original chat settings. Renaming an id must update both this file and
+   `app.js`; there is no compiler to catch the mismatch.
 2. **Four classes are part of `app.js`'s contract too, not just styling.**
    - `.slider`: `syncControls()` calls `$(id).closest(".slider")` for the three sampling sliders (`app.js:458`). Remove the wrapper and it throws.
    - `.chip`: `wireChips()` attaches its click handler to every `.chip` in the document (`app.js:188-195`). Any element with that class sends its own text as a message.
@@ -243,7 +255,7 @@ Edit both copies (lines 108 and 135 here, `app.js:141` and `501`). To make the c
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Unstyled page. Chromium's console says "Refused to apply style from '…/static/styles.css' because its MIME type ('text/plain') is not a supported stylesheet MIME type, and strict MIME checking is enabled." | Python's `mimetypes` reads the Windows registry, where some installers map `.css` and `.js` to `text/plain`. Line 1 puts the page in standards mode, where browsers refuse such a stylesheet. | Fixed in v0.2: `app.py:46-47` pins `text/css` and `text/javascript`, and `test_ui_assets_are_served_with_browser_safe_types` guards it. With `ghuumi serve -c test --port 8790` running, `(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8790/static/styles.css).Headers['Content-Type']` must print `text/css; charset=utf-8`. |
-| Stuck at "connecting…" with a pulsing amber dot; chips are dead; Send does nothing | `app.js` never ran, or `init()` threw before `refreshInfo()`. Causes: a 404 on `/static/app.js`, a syntax error, corrupt `localStorage["ghuumi.messages"]` (`app.js:36` throws), `async` added to line 140, or a renamed id (see "Which function reads which id") | Read the DevTools console. Restore the id or the tag. For corrupt storage, run `localStorage.removeItem("ghuumi.messages")`. |
+| Stuck at "connecting…" with a pulsing amber dot; chips are dead; Send does nothing | `app.js` never ran, or `init()` threw before `refreshInfo()`. Causes include a 404/syntax error, an invalid newly added id reference, or making the classic script async. Invalid session JSON is ignored safely. | Read the DevTools console. Restore the id or script tag; clear `ghuumi.sessions` only if persisted state itself is suspect. |
 | Red dot and "server unreachable" while the API answers | An id read only by `refreshInfo()` is gone, or an index slider's `max` runs past its array while tuned settings are unticked | The console shows the `TypeError`. Restore the id, or fix `max`. |
 | You edited the chips here and nothing changed | `renderAll()` replaces the static empty state at init | Edit `app.js:143-145`. |
 | Clicking some other button sends its label as a message | It has class `chip`, and `wireChips()` wires every `.chip` in the document | Use another class name. |
@@ -264,7 +276,7 @@ Edit both copies (lines 108 and 135 here, `app.js:141` and `501`). To make the c
 
 ## Related files
 
-- `ui\app.js` — reads 33 of this file's 38 ids and owns all dynamic content; see `docs\howto\ui\app.js.md`
+- `ui\app.js` — owns the dynamic integration and chat DOM; see `docs\howto\ui\app.js.md`
 - `ui\styles.css` — styles `#app`, `#sidebar`, `#main`, `#messages`, `#composer`, `#input`, `#send-btn`, `#stop-btn` and the classes used here; see `docs\howto\ui\styles.css.md`
 - `src\ghuumi\server\app.py` — serves this file at `/` and `ui\` at `/static` (226–231); pins the MIME types (43–47)
 - `src\ghuumi\server\routes_chat.py` — `/v1/info` (224–245), `/v1/chat/completions`, `/v1/backend` (248–259)

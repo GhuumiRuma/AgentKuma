@@ -170,6 +170,65 @@ class Workspace:
             out.append(f"(stopped after {limit} entries; list a subfolder to see more)")
         return "\n".join(out)
 
+    def search_files(self, query: Any = "", limit: Any = 80) -> list[dict[str, Any]]:
+        """Find file paths inside the workspace without following links."""
+        text = "" if query in (None, "") else str(query).strip().casefold()
+        if len(text) > 200:
+            raise ToolError("The file search query is longer than 200 characters.")
+        cap = _whole(limit, "limit", 1, 200)
+        found: list[dict[str, Any]] = []
+        visited = 0
+        scan_cap = max(5_000, min(100_000, self.config.max_list_entries * 20))
+
+        def visit(folder: Path, prefix: str) -> None:
+            nonlocal visited
+            if len(found) >= cap or visited >= scan_cap:
+                return
+            try:
+                with os.scandir(folder) as scan:
+                    entries = sorted(scan, key=lambda item: item.name.casefold())
+            except OSError:
+                return
+            for entry in entries:
+                visited += 1
+                if visited > scan_cap or len(found) >= cap:
+                    return
+                rel = f"{prefix}{entry.name}" if prefix else entry.name
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if _is_link(info):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    hidden_tool_folder = (
+                        entry.name.startswith(".")
+                        and entry.name.casefold() != ".github"
+                    )
+                    if (
+                        entry.name.casefold() not in _NOT_EXPANDED
+                        and not hidden_tool_folder
+                    ):
+                        visit(Path(entry.path), f"{rel}/")
+                    continue
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or entry.name.casefold() == ".git"
+                    or (text and text not in rel.casefold())
+                ):
+                    continue
+                found.append(
+                    {
+                        "path": rel,
+                        "name": entry.name,
+                        "size": info.st_size,
+                        "extension": Path(entry.name).suffix.lower(),
+                    }
+                )
+
+        visit(self.root, "")
+        return found
+
     def _walk(self, folder: Path, prefix: str, levels: int, out: list[str], limit: int) -> bool:
         """Append `folder`'s entries to `out`; False once `limit` entries are listed."""
         try:
@@ -447,6 +506,124 @@ class Workspace:
         return missing[::-1]
 
 
+@dataclass(frozen=True)
+class WorkspaceChoice:
+    """One user-selectable folder beneath the configured project root."""
+
+    id: str
+    name: str
+    path: Path
+    relative: str
+    is_repository: bool
+    workspace: Workspace
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "path": str(self.path),
+            "relative": self.relative,
+            "is_repository": self.is_repository,
+        }
+
+
+class WorkspaceRegistry:
+    """Discover and retain safe web-client workspace selections."""
+
+    def __init__(self, config: WorkspaceConfig) -> None:
+        self.config = config
+        self.base = Workspace(config) if config.root else None
+        self._choices: dict[str, WorkspaceChoice] = {}
+        self._selected: dict[str, str] = {}
+        self.refresh()
+
+    @property
+    def available(self) -> bool:
+        return self.base is not None
+
+    def refresh(self) -> list[WorkspaceChoice]:
+        """Rediscover Git repositories without ever leaving the configured root."""
+        if self.base is None:
+            self._choices = {}
+            return []
+        base = self.base.root
+        choices: dict[str, WorkspaceChoice] = {}
+        self._add_choice(choices, base, ".")
+
+        def visit(folder: Path, depth: int) -> None:
+            if depth >= self.config.discovery_depth:
+                return
+            try:
+                with os.scandir(folder) as scan:
+                    entries = sorted(scan, key=lambda item: item.name.casefold())
+            except OSError:
+                return
+            for entry in entries:
+                if len(choices) >= self.config.max_discovered_workspaces:
+                    return
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not _is_folder(info) or entry.name.casefold() in _NOT_EXPANDED:
+                    continue
+                path = Path(entry.path)
+                if _is_git_repository(path):
+                    self._add_choice(choices, path, path.relative_to(base).as_posix())
+                visit(path, depth + 1)
+
+        visit(base, 0)
+        self._choices = choices
+        valid = set(choices)
+        self._selected = {
+            client: selected
+            for client, selected in self._selected.items()
+            if selected in valid
+        }
+        return list(choices.values())
+
+    def choices(self) -> list[WorkspaceChoice]:
+        return list(self._choices.values())
+
+    def select(self, client_id: str, workspace_id: str) -> WorkspaceChoice:
+        choice = self._choices.get(workspace_id)
+        if choice is None:
+            raise ToolError("That workspace is not available beneath the configured project folder.")
+        self._selected[client_id] = workspace_id
+        return choice
+
+    def for_client(self, client_id: str | None) -> Workspace | None:
+        if not self._choices or client_id is None:
+            return self.base
+        selected = self._selected.get(client_id)
+        choice = self._choices.get(selected) if selected else None
+        return (choice.workspace if choice else self.base)
+
+    def choice_for(self, client_id: str | None) -> WorkspaceChoice | None:
+        if not self._choices:
+            return None
+        selected = self._selected.get(client_id or "")
+        return self._choices.get(selected) if selected else next(iter(self._choices.values()))
+
+    def _add_choice(
+        self,
+        choices: dict[str, WorkspaceChoice],
+        path: Path,
+        relative: str,
+    ) -> None:
+        key = os.path.normcase(str(path))
+        workspace_id = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
+        config = self.config.model_copy(update={"root": str(path)})
+        choices[workspace_id] = WorkspaceChoice(
+            id=workspace_id,
+            name=path.name or str(path),
+            path=path,
+            relative=relative,
+            is_repository=_is_git_repository(path),
+            workspace=Workspace(config),
+        )
+
+
 # -- the tools ---------------------------------------------------------------
 
 _PATH = {"type": "string", "description": "Path relative to the project folder, e.g. 'src/app.js'."}
@@ -711,6 +888,15 @@ def _within(child: Path, parent: Path) -> bool:
         return os.path.commonpath([inner, outer]) == outer
     except ValueError:  # different drives
         return False
+
+
+def _is_git_repository(path: Path) -> bool:
+    marker = path / ".git"
+    try:
+        info = os.lstat(marker)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) or (stat.S_ISDIR(info.st_mode) and not _is_link(info))
 
 
 def _is_link(info: os.stat_result) -> bool:

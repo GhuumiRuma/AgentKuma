@@ -22,6 +22,21 @@
               aria-label="Close controls">Close</button>
     </header>
 
+    <section class="panel" id="sessions-panel">
+      <div class="panel-heading-row">
+        <div class="panel-title">Chats</div>
+        <div class="panel-actions">
+          <button id="rename-chat-btn" class="icon-button secondary" type="button"
+                  title="Rename this chat" aria-label="Rename this chat">Aa</button>
+          <button id="export-chat-btn" class="icon-button secondary" type="button"
+                  title="Export this chat" aria-label="Export this chat">Export</button>
+          <button id="new-chat-btn" class="icon-button" type="button"
+                  title="Start a new chat" aria-label="Start a new chat">New</button>
+        </div>
+      </div>
+      <div id="chat-list" class="chat-list" aria-label="Saved chats"></div>
+    </section>
+
     <section class="panel hidden" id="auth-panel">
       <div class="panel-title">API access</div>
       <small class="muted">This server requires its configured API key.</small>
@@ -37,35 +52,72 @@
         <span id="status-text">connecting…</span>
       </div>
       <dl class="kv" id="model-facts">
-        <dt>model</dt><dd id="fact-model">—</dd>
-        <dt>backend</dt><dd id="fact-backend">—</dd>
-        <dt>device</dt><dd id="fact-device">—</dd>
-        <dt>dtype</dt><dd id="fact-dtype">—</dd>
-        <dt>context</dt><dd id="fact-context">—</dd>
+        <dt>model</dt><dd id="fact-model">&ndash;</dd>
+        <dt>backend</dt><dd id="fact-backend">&ndash;</dd>
+        <dt>device</dt><dd id="fact-device">&ndash;</dd>
+        <dt>dtype</dt><dd id="fact-dtype">&ndash;</dd>
+        <dt>context</dt><dd id="fact-context">&ndash;</dd>
       </dl>
     </section>
 
     <section class="panel" id="tool-panel">
-      <div class="panel-title">Agent tools</div>
+      <div class="panel-heading-row">
+        <div class="panel-title">Workspace</div>
+        <button id="refresh-workspace-btn" class="icon-button secondary" type="button"
+                title="Refresh workspace discovery">Refresh</button>
+      </div>
       <small class="muted" id="tool-availability">No project folder is enabled.</small>
+      <select id="workspace-select" aria-label="Selected workspace" disabled></select>
+      <div class="workspace-meta">
+        <span id="workspace-branch">No Git branch</span>
+        <span id="workspace-changes">No workspace</span>
+      </div>
       <code class="tool-workspace" id="tool-workspace" hidden></code>
       <label class="check">
         <input type="checkbox" id="enable-tools" disabled />
         <span>Allow tools for this chat</span>
       </label>
-      <small class="muted" id="tool-approval-note">Every command, file change and browser action waits for approval.</small>
+      <label class="check">
+        <input type="checkbox" id="inline-completion-enabled" />
+        <span>Suggest code while I type</span>
+      </label>
+      <small class="muted" id="tool-approval-note">
+        Every command, file change and browser action waits for approval.
+      </small>
       <small class="tool-command-status hidden" id="tool-command-status" role="status"></small>
       <small class="tool-list" id="tool-list"></small>
       <small class="tool-errors hidden" id="tool-errors"></small>
     </section>
 
+    <section class="panel" id="github-panel">
+      <div class="panel-heading-row">
+        <div class="panel-title">GitHub</div>
+        <button id="github-refresh-btn" class="icon-button secondary" type="button"
+                title="Refresh GitHub context">Refresh</button>
+      </div>
+      <a id="github-repository" class="repository-link hidden" target="_blank"
+         rel="noopener"></a>
+      <small class="muted" id="github-status">Select a workspace with a GitHub remote.</small>
+      <div class="github-tabs" role="tablist" aria-label="Repository items">
+        <button id="github-issues-tab" class="github-tab is-active" role="tab"
+                aria-selected="true" type="button">Issues</button>
+        <button id="github-pulls-tab" class="github-tab" role="tab"
+                aria-selected="false" type="button">Pull requests</button>
+      </div>
+      <div id="github-items" class="github-items" aria-live="polite"></div>
+      <div class="github-actions">
+        <button id="github-draft-issue-btn" class="ghost compact" type="button">Draft issue</button>
+        <button id="github-draft-pr-btn" class="ghost compact" type="button">Draft PR</button>
+      </div>
+    </section>
+
     <section class="panel">
       <div class="panel-title">Last response</div>
       <dl class="kv">
-        <dt>first token</dt><dd id="stat-ttft">—</dd>
-        <dt>thinking</dt><dd id="stat-think">—</dd>
-        <dt>speed</dt><dd id="stat-tps">—</dd>
-        <dt>tokens</dt><dd id="stat-tokens">—</dd>
+        <dt>first token</dt><dd id="stat-ttft">&ndash;</dd>
+        <dt>thinking</dt><dd id="stat-think">&ndash;</dd>
+        <dt>speed</dt><dd id="stat-tps">&ndash;</dd>
+        <dt>tokens</dt><dd id="stat-tokens">&ndash;</dd>
       </dl>
     </section>
 
@@ -132,10 +184,17 @@
   <main id="main">
     <button id="sidebar-toggle" class="mobile-only sidebar-toggle" type="button"
             aria-controls="sidebar" aria-expanded="false">Controls</button>
+    <header id="context-strip" class="context-strip">
+      <div>
+        <strong id="active-chat-title">New chat</strong>
+        <span id="active-workspace-name">No workspace</span>
+      </div>
+      <span id="context-count">No context attached</span>
+    </header>
     <div id="messages">
       <div class="empty-state">
-        <h2>Ask anything</h2>
-        <p>Running entirely on your machine. Nothing leaves this computer.</p>
+        <h2>Ask, inspect, and build</h2>
+        <p>Local inference with explicit control over every workspace or GitHub action.</p>
         <div class="suggestions">
           <button class="chip">Explain what a KV cache is and why it matters</button>
           <button class="chip">Write a Python function to parse an ISO 8601 duration</button>
@@ -168,14 +227,32 @@
       <div class="composer-inner">
         <div id="command-menu" class="command-menu hidden" role="listbox"
              aria-label="Slash commands"></div>
+        <div id="reference-chips" class="reference-chips hidden" aria-label="Attached context"></div>
+        <section id="completion-panel" class="completion-panel hidden" aria-live="polite">
+          <div class="completion-heading">
+            <span>Inline suggestion</span>
+            <small><kbd>Tab</kbd> accept · <kbd>Esc</kbd> discard</small>
+          </div>
+          <pre id="completion-text" tabindex="0"></pre>
+          <div class="completion-actions">
+            <button id="discard-completion-btn" class="ghost compact" type="button">Discard</button>
+            <button id="accept-completion-btn" class="compact" type="button">Accept</button>
+          </div>
+        </section>
         <textarea id="input" rows="1" role="combobox" aria-autocomplete="list"
                   aria-controls="command-menu" aria-expanded="false"
-                  placeholder="Message Ghuumi…  (Type / for commands; Enter to send)"></textarea>
+                  placeholder="Message Ghuumi...  (Type / for commands; Enter to send)"></textarea>
         <div class="composer-bar">
+          <button id="reference-btn" class="pill" type="button" aria-expanded="false"
+                  aria-controls="reference-popover">@ Add context</button>
           <button id="think-btn" class="pill" type="button" aria-pressed="false"
                   title="Let the model reason before it answers (reasoning models only)">
             <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.6 10.8c.6.5 1 1.2 1.1 2V16h5v-.2c.1-.8.5-1.5 1.1-2A6 6 0 0 0 12 3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             Think
+          </button>
+          <button id="completion-btn" class="pill" type="button"
+                  title="Request a code completion (Ctrl+Space)">
+            Complete
           </button>
           <span id="yolo-badge" class="yolo-badge hidden"
                 title="YOLO is on: changing tools run without another approval">YOLO · AUTO</span>
@@ -187,12 +264,37 @@
             <svg viewBox="0 0 24 24" width="16" height="16"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg>
           </button>
         </div>
+        <div id="reference-popover" class="reference-popover hidden">
+          <label for="reference-search">Find a workspace file</label>
+          <input id="reference-search" type="text" placeholder="Type part of a path…" />
+          <div id="reference-results" class="reference-results"></div>
+        </div>
       </div>
-      <p class="hint" id="hint">Local model · your data stays on device</p>
+      <p class="hint" id="hint">Local model · workspace and GitHub access stay explicit</p>
     </div>
   </main>
 
 </div>
+<dialog id="apply-dialog">
+  <form method="dialog" class="apply-form">
+    <div class="dialog-heading">
+      <div>
+        <h2>Apply generated code</h2>
+      </div>
+      <button id="close-apply-dialog" class="icon-button secondary" type="button"
+              aria-label="Close apply dialog">Close</button>
+    </div>
+    <label for="apply-path">File path in the selected workspace</label>
+    <input id="apply-path" type="text" autocomplete="off" placeholder="src/app.py" required />
+    <label for="apply-preview">Code to write</label>
+    <pre id="apply-preview" tabindex="0"></pre>
+    <p class="muted">You will review the exact diff before the file changes.</p>
+    <div class="dialog-actions">
+      <button id="cancel-apply-btn" class="secondary" type="button">Cancel</button>
+      <button id="review-apply-btn" type="button">Review diff</button>
+    </div>
+  </form>
+</dialog>
 <script src="/static/app.js"></script>
 </body>
 </html>

@@ -19,8 +19,14 @@
 - the markup `ui\app.js` builds at runtime: message rows (`messageEl()`), markdown (`renderMarkdown()`), thinking panels (`thinkingHtml()` and the live panel in `send()`), the streaming cursor, notes and the stats line.
 - the request approval region: exact command/script/diff summary, warning, result
   output and pending/running/denied/failed/completed state, including a running
-  audit card for actions auto-approved by YOLO;
+  audit card for actions auto-approved by YOLO.
+- integration surfaces: saved chat rows, workspace/GitHub panels, context chips,
+  file search popover, completion preview and the code-apply dialog.
 - the slash-command listbox, command-only message role and YOLO mode badge.
+
+At touch breakpoints, code-block actions stay visible instead of depending on a
+hover. The existing off-canvas sidebar remains the control surface on narrow
+screens.
 
 `index.html` loads it render-blocking from `<head>` (line 7). The server serves it from the repo's `ui\` folder at `/static/styles.css`, with the type pinned to `text/css` (`src\ghuumi\server\app.py:43-47`), because browsers ignore a stylesheet served as `text/plain`.
 

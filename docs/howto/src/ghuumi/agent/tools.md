@@ -12,7 +12,16 @@ This file defines:
 - **`Action`**, a change that is ready to make: the `summary` shown to the user, and the `apply` coroutine that makes it.
 - **`ApprovalRequest`** and **`Approver`**: the question put to whoever approves (the tool, its arguments, and the summary), and the async callback that answers it.
 - **`ToolBelt`**, the tools one agent offers. It is built from `agent.enabled_tools` and withholds every tool that needs approval when there is no approver. `with_approver()` creates a shallow request-local clone over the same tool and MCP connections without mutating the shared belt.
-- **`current_time`**, the reference read-only tool. **`WORKSPACE_TOOLS`** lists the six normal project-folder tools (`list_files`, `read_file`, `write_file`, `edit_file`, `run_command`, `scaffold_app`). `run_shell` is added only after explicit shell opt-in.
+- **`current_time`**, the reference read-only tool. **`WORKSPACE_TOOLS`** now
+  includes the file/scaffold/command tools plus Git context
+  (`git_status`, `git_diff`, `git_log`) and GitHub
+  repository/issue/PR read and write tools. `run_shell` is added only after
+  explicit shell opt-in. See [repository.md](repository.md).
+
+`with_approver(..., workspace=selected)` can rebuild only the workspace-bound
+tools in a shallow request clone. MCP and read-only non-workspace tools remain
+shared; selecting a nested repository therefore never mutates another browser
+tab's tool belt.
 
 `ChatAgent` (`src\ghuumi\agent\chat.py`) runs the loop. It sends `ToolBelt.specs()` with each request, runs each call the model makes through `ToolBelt.invoke()`, appends the results as `TOOL` messages, and asks the model again. It stops when the model answers in prose, or after `agent.max_tool_iterations` rounds.
 
@@ -70,7 +79,7 @@ model asks for a tool call
 | `ApprovalRequest` | `ApprovalRequest(tool: str, arguments: dict, summary: str, call_id: str \| None = None)` | One decision for the approver. `call_id` lets a web client associate the action with its tool result. |
 | `Approver` | `Callable[[ApprovalRequest], Awaitable[bool]]` | `True` applies the action; `False` declines it. |
 | `declined` | `declined(name: str) -> str` | The text the model gets on a no: `DENIED: the user declined this <name> call. Nothing was done. Do not retry it unchanged; ask the user what they want instead.` |
-| `WORKSPACE_TOOLS` | `tuple[str, ...]` | The six normal workspace tools added by `chat`, `serve` and `app` after `--workspace`. |
+| `WORKSPACE_TOOLS` | `tuple[str, ...]` | File, command, scaffold, Git and GitHub tools added by `chat`, `serve` and `app` after `--workspace`. |
 | `CurrentTimeTool` | `class CurrentTimeTool(Tool)` | `current_time`: the local date and time, in an optional strftime `format`. |
 | `ToolBelt` | `ToolBelt(names: Sequence[str], *, workspace: WorkspaceConfig \| None = None, approver: Approver \| None = None)` | Build the tools for one agent. Duplicate names count once. Raises `RegistryError` for an unknown name, and `ConfigError` when a folder tool is offered but `workspace.root` is not set. |
 | `ToolBelt.tools` | `dict[str, Tool]` | The offered tools, by name. |
